@@ -1,0 +1,14 @@
+# Python sanal ortamı ve önbellek dosyaları
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+
+# PyCharm / IDE ayarları
+.idea/
+
+# Veritabanı ve ortam değişkenleri
+*.db
+*.sqlite3
+.env
