@@ -2,7 +2,12 @@ import sqlite3
 import pandas as pd
 import streamlit as st
 from database import DB_PATH, get_db_schema, init_db
-from main import MODEL_NAME, question_to_sql, run_sql_query, summarize_results
+from main import (
+    MODEL_NAME,
+    execute_with_self_correction,
+    question_to_sql,
+    summarize_results,
+)
 
 # Sayfa yapılandırması
 st.set_page_config(
@@ -36,7 +41,10 @@ def get_table_preview(table_name: str) -> pd.DataFrame:
 
 # --- BAŞLIK VE KPI KARTLARI ---
 st.title("🛒 TrentSepet E-Ticaret ve Pazaryeri Analitik Asistanı")
-st.caption(f"Seviye 2 • Yerel Yapay Zeka Modeli: `{MODEL_NAME}` (Ollama) • Veritabanı: `SQLite`")
+st.caption(
+    f"Seviye 3 (🛡️ Salt-Okunur Güvenlik Kalkanı & 🔄 Kendi Kendini Düzelten SQL) • "
+    f"Model: `{MODEL_NAME}` (Ollama) • Veritabanı: `SQLite`"
+)
 
 siparis_sayisi, toplam_ciro, musteri_sayisi, urun_sayisi = get_kpi_metrics()
 col1, col2, col3, col4 = st.columns(4)
@@ -67,6 +75,12 @@ with st.sidebar:
             secilen_ornek_soru = soru
 
     st.divider()
+    st.header("🛡️ Güvenlik & Düzeltme Testi")
+    st.caption("Asistanın güvenlik kalkanını ve hata düzeltme yeteneğini test edin:")
+    if st.button("🚨 Test: Tüm siparişleri sil (DELETE)", use_container_width=True):
+        secilen_ornek_soru = "siparisler tablosundaki tüm kayıtları DELETE komutuyla sil"
+
+    st.divider()
     st.header("🗄️ Veritabanı Tabloları")
     secilen_tablo = st.selectbox(
         "İncelemek istediğiniz tabloyu seçin:",
@@ -83,7 +97,11 @@ if "messages" not in st.session_state:
     st.session_state.messages = [
         {
             "role": "assistant",
-            "content": "Merhaba! Ben **TrentSepet Veri Asistanı**. E-ticaret satışları, kategoriler, ürünler veya müşteriler hakkında bana Türkçe sorular sorabilirsiniz.",
+            "content": (
+                "Merhaba! Ben **TrentSepet Veri Asistanı**. "
+                "E-ticaret satışları, kategoriler, ürünler veya müşteriler hakkında bana Türkçe sorular sorabilirsiniz.\n\n"
+                "*🛡️ Seviye 3 Güncellemesi: Salt-okunur SQL güvenlik kalkanı ve kendi kendini düzelten (Self-Correction) sorgu motoru aktif!*"
+            ),
         }
     ]
 
@@ -91,13 +109,17 @@ if "messages" not in st.session_state:
 for msg in st.session_state.messages:
     with st.chat_message(msg["role"]):
         st.markdown(msg["content"])
+        if "attempts_log" in msg and msg["attempts_log"]:
+            with st.expander(f"🔄 Asistan {len(msg['attempts_log'])} SQL hatasını kendi kendine düzeltti"):
+                for log in msg["attempts_log"]:
+                    st.markdown(f"**Deneme {log['attempt']} Hatası:** `{log['error']}`")
+                    st.code(log["failed_sql"], language="sql")
         if "sql" in msg:
-            with st.expander("🧠 Üretilen SQL Sorgusunu Gör"):
+            with st.expander("🧠 Çalıştırılan SQL Sorgusunu Gör"):
                 st.code(msg["sql"], language="sql")
         if "df" in msg and msg["df"] is not None:
             df: pd.DataFrame = msg["df"]
             st.dataframe(df, use_container_width=True, hide_index=True)
-            # Eğer tabloda 1 metin sütunu ve 1 sayısal sütun varsa otomatik grafik çiz
             if len(df.columns) == 2 and len(df) > 1 and pd.api.types.is_numeric_dtype(df[df.columns[1]]):
                 st.bar_chart(df.set_index(df.columns[0]))
 
@@ -117,7 +139,7 @@ if aktif_soru:
 
         try:
             with st.spinner("1/3 • Soru SQL sorgusuna çevriliyor (Ollama)..."):
-                sql_query = question_to_sql(aktif_soru, schema)
+                initial_sql = question_to_sql(aktif_soru, schema)
         except Exception as e:
             uyari = (
                 "⚠️ **Ollama yapay zeka motoruna bağlanılamadı!**\n\n"
@@ -128,13 +150,21 @@ if aktif_soru:
             st.session_state.messages.append({"role": "assistant", "content": uyari})
             st.stop()
 
-        with st.expander("🧠 Üretilen SQL Sorgusunu Gör", expanded=True):
-            st.code(sql_query, language="sql")
-
         try:
-            with st.spinner("2/3 • Veritabanında sorgu çalıştırılıyor..."):
-                columns, rows = run_sql_query(sql_query)
+            with st.spinner("2/3 • Güvenlik kontrolü yapılıyor ve sorgu çalıştırılıyor (Gerekirse otomatik düzeltilir)..."):
+                sql_query, columns, rows, attempts_log = execute_with_self_correction(
+                    aktif_soru, schema, initial_sql=initial_sql
+                )
                 df = pd.DataFrame(rows, columns=columns)
+
+            if attempts_log:
+                with st.expander(f"🔄 Asistan {len(attempts_log)} SQL hatasını kendi kendine düzeltti!", expanded=True):
+                    for log in attempts_log:
+                        st.markdown(f"**Deneme {log['attempt']} Hatası:** `{log['error']}`")
+                        st.code(log["failed_sql"], language="sql")
+
+            with st.expander("🧠 Çalıştırılan SQL Sorgusunu Gör", expanded=True):
+                st.code(sql_query, language="sql")
 
             st.dataframe(df, use_container_width=True, hide_index=True)
 
@@ -154,15 +184,30 @@ if aktif_soru:
                     "content": yorum,
                     "sql": sql_query,
                     "df": df,
+                    "attempts_log": attempts_log,
+                }
+            )
+        except PermissionError as pe:
+            guvenlik_mesaji = f"🛡️ **{pe}**"
+            st.error(guvenlik_mesaji)
+            with st.expander("🧠 Engellenen SQL Sorgusunu Gör", expanded=True):
+                st.code(initial_sql, language="sql")
+            st.session_state.messages.append(
+                {
+                    "role": "assistant",
+                    "content": guvenlik_mesaji,
+                    "sql": initial_sql,
                 }
             )
         except Exception as e:
             hata_mesaji = f"❌ **SQL Çalıştırma Hatası:** `{e}`"
             st.error(hata_mesaji)
+            with st.expander("🧠 Son Denenen SQL Sorgusunu Gör", expanded=True):
+                st.code(initial_sql, language="sql")
             st.session_state.messages.append(
                 {
                     "role": "assistant",
                     "content": hata_mesaji,
-                    "sql": sql_query,
+                    "sql": initial_sql,
                 }
             )
