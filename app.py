@@ -20,12 +20,22 @@ st.set_page_config(
 init_db()
 
 
-def get_kpi_metrics() -> tuple[int, float, float, int, float, float]:
-    """Üstteki özet kartlar (KPI) için 6 temel pazaryeri metriğini çeker."""
+def get_kpi_metrics() -> tuple[int, float, float, int, float, float, int, float]:
+    """Üstteki özet kartlar (KPI) için temel pazaryeri metriklerini çeker."""
     with sqlite3.connect(DB_PATH) as conn:
         cursor = conn.cursor()
-        cursor.execute("SELECT COUNT(*), COALESCE(SUM(toplam_tutar), 0) FROM siparisler;")
-        siparis_sayisi, toplam_ciro = cursor.fetchone()
+        # Sipariş sayısı (kayıt sayısı), satılan ürün adedi (parça) ve brüt ciro
+        cursor.execute(
+            "SELECT COUNT(*), COALESCE(SUM(adet), 0), COALESCE(SUM(toplam_tutar), 0) FROM siparisler;"
+        )
+        siparis_sayisi, satilan_urun_adedi, brut_ciro = cursor.fetchone()
+
+        # Net ciro = brüt ciro - SADECE onaylanmış iadeler
+        cursor.execute(
+            "SELECT COALESCE(SUM(iade_tutari), 0) FROM iadeler WHERE iade_durumu = 'Onaylandı';"
+        )
+        onaylanan_iade = cursor.fetchone()[0]
+        toplam_ciro = brut_ciro - onaylanan_iade
 
         cursor.execute("SELECT COALESCE(AVG(satici_puani), 0) FROM saticilar;")
         ort_satici_puani = cursor.fetchone()[0]
@@ -46,6 +56,8 @@ def get_kpi_metrics() -> tuple[int, float, float, int, float, float]:
         geciken_kargo_sayisi,
         toplam_iade_tutari,
         ort_yorum_puani,
+        satilan_urun_adedi,
+        brut_ciro,
     )
 
 
@@ -69,11 +81,21 @@ st.caption(
     geciken_kargo_sayisi,
     toplam_iade_tutari,
     ort_yorum_puani,
+    satilan_urun_adedi,
+    brut_ciro,
 ) = get_kpi_metrics()
 
 col1, col2, col3, col4, col5, col6 = st.columns(6)
-col1.metric("📦 Toplam Sipariş", f"{siparis_sayisi} Adet")
-col2.metric("💰 Net Ciro", f"{toplam_ciro:,.0f} TL")
+col1.metric(
+    "📦 Sipariş Sayısı",
+    f"{siparis_sayisi} Sipariş",
+    help=f"Sipariş kaydı sayısı. Bu siparişlerde toplam {satilan_urun_adedi} adet ürün satıldı.",
+)
+col2.metric(
+    "💰 Net Ciro",
+    f"{toplam_ciro:,.0f} TL",
+    help=f"Brüt ciro ({brut_ciro:,.0f} TL) eksi onaylanmış iadeler.",
+)
 col3.metric("🏪 Ort. Satıcı Puanı", f"{ort_satici_puani:.1f} / 10")
 col4.metric("🚚 Geciken Kargo", f"{geciken_kargo_sayisi} Sipariş")
 col5.metric("↩️ İade Tutarı", f"{toplam_iade_tutari:,.0f} TL")

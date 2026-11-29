@@ -6,7 +6,7 @@ from database import DB_PATH, get_db_schema, init_db
 
 # Bilgisayarımızda yerel çalışan Ollama sunucu adresi ve indirdiğimiz model
 OLLAMA_URL = "http://localhost:11434/api/generate"
-MODEL_NAME = "qwen2.5-coder:3b"
+MODEL_NAME = "qwen2.5-coder:7b"
 
 # Güvenlik Kalkanı: Veritabanını değiştirebilecek veya silebilecek yasaklı SQL komutları
 FORBIDDEN_SQL_KEYWORDS = {
@@ -100,6 +100,13 @@ Tablolar Arası İlişkiler ve Önemli Kurallar:
 8. İade analizlerinde: `iadeler` tablosunu kullan (`iadeler.siparis_id = siparisler.id`). İade sebebi `iadeler.iade_nedeni`, iade tutarı `iadeler.iade_tutari` sütunundadır.
 9. Müşteri yorumları ve ürün yıldız puanı analizlerinde: `musteri_yorumlari` tablosunu kullan (`musteri_yorumlari.urun_id = urunler.id`). Yıldız puanı `musteri_yorumlari.puan` (1-5 arası) sütunundadır.
 10. İndirim kuponu analizlerinde: `indirim_kuponlari` (`siparisler.kupon_id = indirim_kuponlari.id`) ve `siparisler.indirim_tutari` sütunlarını kullan.
+
+İş Terimleri Sözlüğü (Bu tanımlara KESİNLİKLE uy):
+- "Sipariş sayısı", "toplam sipariş", "toplam sipariş adedi", "kaç sipariş" = sipariş kaydı sayısıdır: `SELECT COUNT(*) FROM siparisler`
+- "Satılan ürün adedi", "kaç ürün satıldı", "satış miktarı" = satılan ürün parça sayısıdır: `SELECT SUM(adet) FROM siparisler`
+- "Ciro", "brüt ciro", "toplam satış tutarı" = `SELECT SUM(toplam_tutar) FROM siparisler`
+- "Net ciro" = ciro eksi SADECE onaylanmış iadeler:
+  `SELECT (SELECT SUM(toplam_tutar) FROM siparisler) - (SELECT COALESCE(SUM(iade_tutari), 0) FROM iadeler WHERE iade_durumu = 'Onaylandı') AS net_ciro`
 
 Kullanıcının Sorusu: {question}
 SQL Sorgusu:"""
