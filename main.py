@@ -84,17 +84,22 @@ def validate_sql_safety(sql_query: str) -> tuple[bool, str]:
 def question_to_sql(question: str, schema: str) -> str:
     """1. ADIM: Kullanıcının Türkçe sorusunu veritabanı şemasına bakarak SQL sorgusuna çevirir."""
     prompt = f"""Sen uzman bir SQLite veri analistisin.
-Aşağıda bir e-ticaret veritabanının tablo şemaları verilmiştir:
+Aşağıda bir e-ticaret ve pazaryeri veritabanının 9 tablosunun şemaları verilmiştir:
 
 {schema}
 
 Tablolar Arası İlişkiler ve Önemli Kurallar:
 1. Kullanıcının sorusunu yanıtlamak için SADECE geçerli bir SQLite SELECT sorgusu yaz. Açıklama yazma.
 2. Kullanıcı veritabanını silmek, güncellemek veya yeni kayıt eklemek isterse bile ASLA DELETE, DROP, UPDATE, INSERT yazma.
-3. Satışlar `siparisler` tablosunda tutulur (`urunler` tablosu sadece ürün kataloğudur).
-4. "En çok satılan kategori" veya "En çok satılan ürün" gibi satış miktarı sorularında MUTLAKA `siparisler` tablosunu kullan ve satılan toplam adedi `SUM(siparisler.adet)` ile hesapla.
-   - Kategori satışları için: `siparisler` -> `urunler` (`siparisler.urun_id = urunler.id`) -> `kategoriler` (`urunler.kategori_id = kategoriler.id`) tablolarını JOIN yap ve `SUM(siparisler.adet)` değerine göre sırala.
-5. "En çok ciro / gelir / harcama" sorulursa `siparisler` tablosundaki `SUM(siparisler.toplam_tutar)` değerini hesapla.
+3. Satışlar `siparisler` tablosunda tutulur (`urunler` tablosu ürün kataloğudur).
+4. "En çok satılan kategori" veya "En çok satılan ürün" gibi satış miktarı sorularında MUTLAKA `siparisler` tablosunu kullan ve `SUM(siparisler.adet)` hesapla.
+   - Kategori satışları için: `siparisler` -> `urunler` (`siparisler.urun_id = urunler.id`) -> `kategoriler` (`urunler.kategori_id = kategoriler.id`) JOIN yap.
+5. "Ciro / gelir / harcama" sorulursa `SUM(siparisler.toplam_tutar)` hesapla.
+6. Satıcı analizlerinde: `urunler.satici_id = saticilar.id` bağlantısını kullan. Satıcı puanı `saticilar.satici_puani` sütunundadır.
+7. Kargo ve gecikme analizlerinde: `kargolar` tablosunu kullan (`kargolar.siparis_id = siparisler.id`). Gecikme süresi `kargolar.gecikme_gun` sütunundadır (`gecikme_gun > 0` geciken kargolardır).
+8. İade analizlerinde: `iadeler` tablosunu kullan (`iadeler.siparis_id = siparisler.id`). İade sebebi `iadeler.iade_nedeni`, iade tutarı `iadeler.iade_tutari` sütunundadır.
+9. Müşteri yorumları ve ürün yıldız puanı analizlerinde: `musteri_yorumlari` tablosunu kullan (`musteri_yorumlari.urun_id = urunler.id`). Yıldız puanı `musteri_yorumlari.puan` (1-5 arası) sütunundadır.
+10. İndirim kuponu analizlerinde: `indirim_kuponlari` (`siparisler.kupon_id = indirim_kuponlari.id`) ve `siparisler.indirim_tutari` sütunlarını kullan.
 
 Kullanıcının Sorusu: {question}
 SQL Sorgusu:"""

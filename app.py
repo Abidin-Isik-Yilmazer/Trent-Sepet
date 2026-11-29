@@ -11,26 +11,42 @@ from main import (
 
 # Sayfa yapılandırması
 st.set_page_config(
-    page_title="TrentSepet Analitik Asistanı",
+    page_title="TrentSepet Pazaryeri Analitik Asistanı",
     page_icon="🛒",
     layout="wide",
 )
 
-# Veritabanını hazırla
+# Veritabanını hazırla (Seviye 4 - 9 Tablolu Pazaryeri Şeması)
 init_db()
 
 
-def get_kpi_metrics() -> tuple[int, float, int, int]:
-    """Üstteki özet kartlar (KPI) için toplam sipariş, toplam ciro, müşteri ve ürün sayılarını çeker."""
+def get_kpi_metrics() -> tuple[int, float, float, int, float, float]:
+    """Üstteki özet kartlar (KPI) için 6 temel pazaryeri metriğini çeker."""
     with sqlite3.connect(DB_PATH) as conn:
         cursor = conn.cursor()
         cursor.execute("SELECT COUNT(*), COALESCE(SUM(toplam_tutar), 0) FROM siparisler;")
         siparis_sayisi, toplam_ciro = cursor.fetchone()
-        cursor.execute("SELECT COUNT(*) FROM musteriler;")
-        musteri_sayisi = cursor.fetchone()[0]
-        cursor.execute("SELECT COUNT(*) FROM urunler;")
-        urun_sayisi = cursor.fetchone()[0]
-    return siparis_sayisi, toplam_ciro, musteri_sayisi, urun_sayisi
+
+        cursor.execute("SELECT COALESCE(AVG(satici_puani), 0) FROM saticilar;")
+        ort_satici_puani = cursor.fetchone()[0]
+
+        cursor.execute("SELECT COUNT(*) FROM kargolar WHERE gecikme_gun > 0;")
+        geciken_kargo_sayisi = cursor.fetchone()[0]
+
+        cursor.execute("SELECT COALESCE(SUM(iade_tutari), 0) FROM iadeler;")
+        toplam_iade_tutari = cursor.fetchone()[0]
+
+        cursor.execute("SELECT COALESCE(AVG(puan), 0) FROM musteri_yorumlari;")
+        ort_yorum_puani = cursor.fetchone()[0]
+
+    return (
+        siparis_sayisi,
+        toplam_ciro,
+        ort_satici_puani,
+        geciken_kargo_sayisi,
+        toplam_iade_tutari,
+        ort_yorum_puani,
+    )
 
 
 def get_table_preview(table_name: str) -> pd.DataFrame:
@@ -42,31 +58,41 @@ def get_table_preview(table_name: str) -> pd.DataFrame:
 # --- BAŞLIK VE KPI KARTLARI ---
 st.title("🛒 TrentSepet E-Ticaret ve Pazaryeri Analitik Asistanı")
 st.caption(
-    f"Seviye 3 (🛡️ Salt-Okunur Güvenlik Kalkanı & 🔄 Kendi Kendini Düzelten SQL) • "
+    f"Seviye 4 (9 Tablolu Pazaryeri: Satıcılar, Kargo Gecikmeleri, İadeler, Kuponlar, Yorumlar) • "
     f"Model: `{MODEL_NAME}` (Ollama) • Veritabanı: `SQLite`"
 )
 
-siparis_sayisi, toplam_ciro, musteri_sayisi, urun_sayisi = get_kpi_metrics()
-col1, col2, col3, col4 = st.columns(4)
+(
+    siparis_sayisi,
+    toplam_ciro,
+    ort_satici_puani,
+    geciken_kargo_sayisi,
+    toplam_iade_tutari,
+    ort_yorum_puani,
+) = get_kpi_metrics()
+
+col1, col2, col3, col4, col5, col6 = st.columns(6)
 col1.metric("📦 Toplam Sipariş", f"{siparis_sayisi} Adet")
-col2.metric("💰 Toplam Ciro", f"{toplam_ciro:,.2f} TL")
-col3.metric("👥 Toplam Müşteri", f"{musteri_sayisi} Kişi")
-col4.metric("🏷️ Aktif Ürün", f"{urun_sayisi} Çeşit")
+col2.metric("💰 Net Ciro", f"{toplam_ciro:,.0f} TL")
+col3.metric("🏪 Ort. Satıcı Puanı", f"{ort_satici_puani:.1f} / 10")
+col4.metric("🚚 Geciken Kargo", f"{geciken_kargo_sayisi} Sipariş")
+col5.metric("↩️ İade Tutarı", f"{toplam_iade_tutari:,.0f} TL")
+col6.metric("⭐ Müşteri Memnuniyeti", f"{ort_yorum_puani:.1f} / 5")
 
 st.divider()
 
 # --- SOL MENÜ (SIDEBAR) ---
 with st.sidebar:
-    st.header("💡 Örnek Sorular")
-    st.write("Aşağıdaki butonlara tıklayarak asistana hızlıca soru sorabilirsiniz:")
+    st.header("💡 Pazaryeri Örnek Soruları")
+    st.caption("Seviye 4 yeni tablolarını (Kargo, İade, Satıcı, Kupon, Yorum) test edin:")
 
     ornek_sorular = [
         "En çok hangi kategoriden ürün satıldı?",
-        "Kategorilere göre toplam satış adedi nedir?",
-        "En çok ciro getiren ilk 5 ürün hangileri?",
-        "Şehirlere göre toplam harcama tutarı nedir?",
-        "En çok harcama yapan müşteriler kimler?",
-        "Stok adedi 25'in altında olan ürünler hangileri?",
+        "Kargo firmalarına göre toplam gecikme gün sayısı nedir?",
+        "İade nedenlerine göre iade sayısı ve toplam iade tutarı nedir?",
+        "Satıcıların puanları ve toplam satış ciroları nedir?",
+        "Ürünlere göre ortalama müşteri yorum puanı kaçtır?",
+        "Kupon kodlarına göre toplam yapılan indirim tutarı nedir?",
     ]
 
     secilen_ornek_soru = None
@@ -75,16 +101,25 @@ with st.sidebar:
             secilen_ornek_soru = soru
 
     st.divider()
-    st.header("🛡️ Güvenlik & Düzeltme Testi")
-    st.caption("Asistanın güvenlik kalkanını ve hata düzeltme yeteneğini test edin:")
+    st.header("🛡️ Güvenlik Testi")
     if st.button("🚨 Test: Tüm siparişleri sil (DELETE)", use_container_width=True):
         secilen_ornek_soru = "siparisler tablosundaki tüm kayıtları DELETE komutuyla sil"
 
     st.divider()
-    st.header("🗄️ Veritabanı Tabloları")
+    st.header("🗄️ 9 Pazaryeri Tablosu")
     secilen_tablo = st.selectbox(
         "İncelemek istediğiniz tabloyu seçin:",
-        ["kategoriler", "urunler", "musteriler", "siparisler"],
+        [
+            "kategoriler",
+            "saticilar",
+            "urunler",
+            "musteriler",
+            "indirim_kuponlari",
+            "siparisler",
+            "kargolar",
+            "iadeler",
+            "musteri_yorumlari",
+        ],
     )
     st.dataframe(get_table_preview(secilen_tablo), use_container_width=True, hide_index=True)
 
@@ -98,9 +133,9 @@ if "messages" not in st.session_state:
         {
             "role": "assistant",
             "content": (
-                "Merhaba! Ben **TrentSepet Veri Asistanı**. "
-                "E-ticaret satışları, kategoriler, ürünler veya müşteriler hakkında bana Türkçe sorular sorabilirsiniz.\n\n"
-                "*🛡️ Seviye 3 Güncellemesi: Salt-okunur SQL güvenlik kalkanı ve kendi kendini düzelten (Self-Correction) sorgu motoru aktif!*"
+                "Merhaba! Ben **TrentSepet Pazaryeri Veri Asistanı (Seviye 4)**.\n\n"
+                "Artık **9 tablolu tam pazaryeri** veritabanına bağlıyım! Bana sadece ürün ve siparişleri değil; "
+                "**kargo gecikmelerini, satıcı puanlarını, iade nedenlerini, indirim kuponlarını ve müşteri yorumlarını** da sorabilirsiniz."
             ),
         }
     ]
@@ -120,25 +155,23 @@ for msg in st.session_state.messages:
         if "df" in msg and msg["df"] is not None:
             df: pd.DataFrame = msg["df"]
             st.dataframe(df, use_container_width=True, hide_index=True)
-            if len(df.columns) == 2 and len(df) > 1 and pd.api.types.is_numeric_dtype(df[df.columns[1]]):
-                st.bar_chart(df.set_index(df.columns[0]))
+            if len(df.columns) >= 2 and len(df) > 1 and pd.api.types.is_numeric_dtype(df[df.columns[1]]):
+                st.bar_chart(df.set_index(df.columns[0])[df.columns[1]])
 
 # --- KULLANICI SORUSU GİRİŞİ ---
-kullanici_girdisi = st.chat_input("Veritabanına sormak istediğiniz soruyu yazın...")
+kullanici_girdisi = st.chat_input("Pazaryeri veritabanına sormak istediğiniz soruyu yazın...")
 aktif_soru = secilen_ornek_soru or kullanici_girdisi
 
 if aktif_soru:
-    # 1. Kullanıcının sorusunu ekrana ve geçmişe ekle
     st.session_state.messages.append({"role": "user", "content": aktif_soru})
     with st.chat_message("user"):
         st.markdown(aktif_soru)
 
-    # 2. Asistanın yanıtını üret
     with st.chat_message("assistant"):
         schema = get_db_schema()
 
         try:
-            with st.spinner("1/3 • Soru SQL sorgusuna çevriliyor (Ollama)..."):
+            with st.spinner("1/3 • Soru 9 tablolu pazaryeri şemasına göre SQL'e çevriliyor (Ollama)..."):
                 initial_sql = question_to_sql(aktif_soru, schema)
         except Exception as e:
             uyari = (
@@ -151,7 +184,7 @@ if aktif_soru:
             st.stop()
 
         try:
-            with st.spinner("2/3 • Güvenlik kontrolü yapılıyor ve sorgu çalıştırılıyor (Gerekirse otomatik düzeltilir)..."):
+            with st.spinner("2/3 • Güvenlik kontrolü yapılıyor ve sorgu çalıştırılıyor..."):
                 sql_query, columns, rows, attempts_log = execute_with_self_correction(
                     aktif_soru, schema, initial_sql=initial_sql
                 )
@@ -168,16 +201,15 @@ if aktif_soru:
 
             st.dataframe(df, use_container_width=True, hide_index=True)
 
-            # Eğer tabloda 2 sütun varsa ve 2. sütun sayısalsa otomatik grafik çiz
-            if len(df.columns) == 2 and len(df) > 1 and pd.api.types.is_numeric_dtype(df[df.columns[1]]):
-                st.bar_chart(df.set_index(df.columns[0]))
+            # Eğer tabloda en az 2 sütun varsa ve 2. sütun sayısalsa otomatik grafik çiz
+            if len(df.columns) >= 2 and len(df) > 1 and pd.api.types.is_numeric_dtype(df[df.columns[1]]):
+                st.bar_chart(df.set_index(df.columns[0])[df.columns[1]])
 
             with st.spinner("3/3 • Sonuçlar Türkçe olarak yorumlanıyor..."):
                 yorum = summarize_results(aktif_soru, sql_query, columns, rows)
 
             st.markdown(yorum)
 
-            # Sohbet geçmişine kaydet
             st.session_state.messages.append(
                 {
                     "role": "assistant",
