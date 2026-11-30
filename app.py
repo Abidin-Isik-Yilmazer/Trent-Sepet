@@ -1,6 +1,17 @@
+import importlib
 import sqlite3
 import pandas as pd
 import streamlit as st
+import database
+import knowledge_base
+import main
+
+# main.py, database.py ve knowledge_base.py içinde yapılan değişikliklerin
+# sunucuyu kapatıp açmaya gerek kalmadan anında yüklenmesini sağlar
+importlib.reload(database)
+importlib.reload(knowledge_base)
+importlib.reload(main)
+
 from database import DB_PATH, get_db_schema, init_db, reset_db_with_mode
 from knowledge_base import KNOWLEDGE_BASE_CHUNKS, retrieve_relevant_chunks
 from main import (

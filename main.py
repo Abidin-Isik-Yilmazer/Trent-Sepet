@@ -94,6 +94,16 @@ def classify_intent(question: str, chat_history: list[dict] | None = None) -> st
     if any(k in q_lower for k in ("delete ", "drop ", "truncate ", "tüm kayıtları", "siparişleri sil")):
         return "SQL_VERITABANI"
 
+    # Hızlı Sohbet Yakalayıcı: Kısa günlük sohbet ve selamlaşma ifadelerini anında GENEL_SOHBET'e yönlendir
+    sohbet_Kaliplari = (
+        "merhaba", "selam", "selamlar", "nasılsın", "nasilsin", "naber", "ne haber",
+        "günaydın", "iyi günler", "iyi akşamlar", "teşekkür", "tesekkur", "sağ ol",
+        "sag ol", "eyvallah", "kolay gelsin", "kimsin", "sen kimsin", "adın ne",
+    )
+    kelimeler = re.findall(r"[a-zçğıöşü0-9]+", q_lower)
+    if len(kelimeler) <= 5 and any(k in q_lower for k in sohbet_Kaliplari):
+        return "GENEL_SOHBET"
+
     history_text = format_chat_history(chat_history, max_turns=2)
     prompt = f"""Sen TrentSepet yapay zeka sisteminin Yönlendirici Ajanısın (Router Agent).
 Görevin, kullanıcının sorusunu inceleyip aşağıdaki 3 araçtan (kategoriden) SADECE BİRİNİN adını döndürmektir:
@@ -166,22 +176,58 @@ Cevap:"""
 def answer_general_chat_stream(question: str, chat_history: list[dict] | None = None) -> Iterator[str]:
     """
     💬 GENEL SOHBET YANIT ÜRETİCİ:
-    Selamlaşma ve genel sorulara SQL çalıştırmadan sıcak ve yardımcı bir yanıt üretir.
+    Selamlaşma, hal hatır sorma, teşekkür ve genel sohbet mesajlarına robotik listeler yapmadan,
+    %100 doğal, samimi ve düzgün bir Türkçe ile canlı akış (streaming) yanıtı üretir.
     """
+    import time
+
+    q_lower = question.lower().strip()
+
+    # Sık kullanılan günlük sohbet ifadeleri için %100 doğal ve kusursuz Türkçe yanıtlar
+    hazir_yanit = None
+    if any(k in q_lower for k in ("nasılsın", "nasilsin", "naber", "ne haber", "keyifler nasıl")):
+        hazir_yanit = (
+            "Teşekkür ederim, gayet iyiyim! Siz nasılsınız? "
+            "Bugün TrentSepet verilerinde veya şirket politikalarında birlikte neyi inceleyelim?"
+        )
+    elif any(k in q_lower for k in ("teşekkür", "tesekkur", "sağ ol", "sag ol", "eyvallah", "harikasın", "süpersin")):
+        hazir_yanit = (
+            "Rica ederim, ne demek! Yardımcı olabildiysem ne mutlu bana. "
+            "Başka merak ettiğiniz bir veri veya analiz olursa her zaman buradayım."
+        )
+    elif any(k in q_lower for k in ("günaydın", "gunaydin", "iyi günler", "iyi akşamlar", "kolay gelsin")):
+        hazir_yanit = (
+            "Çok teşekkürler, size de iyi çalışmalar ve harika bir gün dilerim! "
+            "İncelemek istediğiniz bir satış raporu veya pazaryeri verisi var mı?"
+        )
+    elif any(k in q_lower for k in ("merhaba", "selam", "selamlar", "hey")) and len(q_lower.split()) <= 3:
+        hazir_yanit = (
+            "Merhaba! Hoş geldiniz. Bugün TrentSepet pazaryeri verilerinde hangi konuyu incelemek istersiniz?"
+        )
+
+    if hazir_yanit is not None:
+        for kelime in hazir_yanit.split(" "):
+            yield kelime + " "
+            time.sleep(0.03)
+        return
+
     history_text = format_chat_history(chat_history, max_turns=2)
-    prompt = f"""Sen TrentSepet E-Ticaret ve Pazaryeri Analitik Asistanısın.
-Görevin yöneticilere ve satıcılara iki konuda yardımcı olmaktır:
-1. 9 tablolu pazaryeri veritabanı üzerinde (Siparişler, Ürünler, Kategoriler, Satıcılar, Müşteriler, Kargolar, İadeler, Kuponlar, Müşteri Yorumları) SQL analizi ve grafikler üretmek.
-2. TrentSepet Şirket Bilgi Bankası (RAG) üzerinden iade kuralları, kargo SLA cezaları, satıcı puan barajları ve hak ediş ödeme kurallarını açıklamak.
+    prompt = f"""Sen TrentSepet e-ticaret şirketinde çalışan akıllı, samimi ve doğal konuşan bir veri asistanısın.
 
 Önceki Konuşma:
 {history_text}
 
 Kullanıcının Mesajı: "{question}"
 
-Lütfen kullanıcıya kısa, samimi ve profesyonel bir Türkçe ile yanıt ver ve örnek olarak neler sorabileceğini kısaca hatırlat:"""
+Çok Önemli Kurallar:
+1. Tıpkı gerçek ve kibar bir insan iş arkadaşı gibi SADECE 1-2 cümlelik doğal, sıcak bir Türkçe ile cevap ver.
+2. ASLA maddeli veya numaralı liste (1., 2. veya •) yapma!
+3. Bozuk veya devrik çeviri cümleleri kurma; sade, akıcı ve düzgün bir Türkçe kullan.
 
-    return ask_ollama_stream(prompt)
+Doğal Yanıt:"""
+
+    for token in ask_ollama_stream(prompt):
+        yield token
 
 
 def clean_sql(raw_response: str) -> str:
@@ -220,12 +266,19 @@ def format_chat_history(chat_history: list[dict] | None, max_turns: int = 3) -> 
     """
     🗂️ KONUŞMA HAFIZASI (CONVERSATIONAL MEMORY):
     Son `max_turns` (3) konuşmadaki kullanıcı sorusunu, üretilen SQL'i ve kısa cevabı metin haline getirir.
+    Sistemin ilk otomatik karşılama mesajını ("Merhaba! Ben TrentSepet...") hafızaya dahil etmez.
     """
     if not chat_history:
         return "Önceki konuşma yok (Bu ilk soru)."
 
+    # İlk otomatik karşılama mesajını filtrele ki model o şablonu taklit etmesin
+    filtered_history = [
+        m for m in chat_history
+        if not (m.get("role") == "assistant" and "Çok Araçlı (Multi-Tool) Yapay Zeka Ajanı" in m.get("content", ""))
+    ]
+
     turns = []
-    recent_messages = chat_history[-(max_turns * 2) :]
+    recent_messages = filtered_history[-(max_turns * 2) :]
     for msg in recent_messages:
         role = msg.get("role", "")
         content = msg.get("content", "")
