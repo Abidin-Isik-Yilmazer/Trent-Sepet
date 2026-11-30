@@ -4,6 +4,7 @@ import sqlite3
 import urllib.request
 from typing import Iterator
 from database import DB_PATH, get_db_schema, init_db
+from knowledge_base import retrieve_relevant_chunks
 
 # Bilgisayarımızda yerel çalışan Ollama sunucu adresi ve indirdiğimiz model
 OLLAMA_URL = "http://localhost:11434/api/generate"
@@ -32,7 +33,7 @@ def ask_ollama(prompt: str) -> str:
         "prompt": prompt,
         "stream": False,
         "options": {
-            "temperature": 0.0  # SQL yazarken yaratıcılık değil, tam doğruluk istiyoruz
+            "temperature": 0.0
         },
     }
     data = json.dumps(payload).encode("utf-8")
@@ -79,6 +80,110 @@ def ask_ollama_stream(prompt: str) -> Iterator[str]:
                 break
 
 
+def classify_intent(question: str, chat_history: list[dict] | None = None) -> str:
+    """
+    🔀 YÖNLENDİRİCİ AJAN (ROUTER AGENT):
+    Kullanıcının mesajını inceler ve 3 araçtan hangisinin kullanılacağına karar verir:
+    - 'SQL_VERITABANI': Satış, ciro, sipariş, müşteri, satıcı, kargo, iade, yorum sayıları/tabloları veya DELETE/DROP testleri.
+    - 'BILGI_BANKASI_RAG': Şirket kuralları, iade politikası kaç gün, kargo SLA cezaları, satıcı puan barajları, komisyon kuralları, net ciro nasıl hesaplanır gibi sözel kural/politika soruları.
+    - 'GENEL_SOHBET': Merhaba, nasılsın, teşekkürler, sen kimsin, neler yapabilirsin gibi sohbet mesajları.
+    """
+    q_lower = question.lower().strip()
+
+    # Güvenlik testi sorularını doğrudan SQL aracına yönlendir ki güvenlik kalkanı test edilebilsin
+    if any(k in q_lower for k in ("delete ", "drop ", "truncate ", "tüm kayıtları", "siparişleri sil")):
+        return "SQL_VERITABANI"
+
+    history_text = format_chat_history(chat_history, max_turns=2)
+    prompt = f"""Sen TrentSepet yapay zeka sisteminin Yönlendirici Ajanısın (Router Agent).
+Görevin, kullanıcının sorusunu inceleyip aşağıdaki 3 araçtan (kategoriden) SADECE BİRİNİN adını döndürmektir:
+
+1. SQL_VERITABANI
+   - Ne zaman seçilir: Veritabanındaki tablolarla ilgili sayısal analiz, kaç adet, toplam/ortalama, en çok/en az, sıralama, listeleme, satıcıların/kategorilerin/şehirlerin satışları, kargo gecikme sayıları, iade tutarları, yorum puanları veya önceki bir SQL sorusunun devamı ("peki İstanbul için", "onun puanı kaç") sorulduğunda.
+
+2. BILGI_BANKASI_RAG
+   - Ne zaman seçilir: Şirket politikaları, kuralları ve prosedürleri sorulduğunda. Örneğin:
+     * "İade süresi kaç gündür? Hangi ürünlerde iade kabul edilmez?"
+     * "Kargo gecikme cezası (SLA) kuralları nedir?"
+     * "Satıcı puanı 8.0 veya 7.0 altına düşerse ne olur? Yıldız satıcı rozeti şartı nedir?"
+     * "Hak ediş ödemeleri ne zaman yapılır? Komisyon kuralları nasıl işler?"
+     * "Net ciro formülü / tanımı nedir, nasıl hesaplanır?"
+
+3. GENEL_SOHBET
+   - Ne zaman seçilir: Selamlaşma ("Merhaba", "Selam", "Nasılsın"), teşekkür etme veya "Sen kimsin, bana nasıl yardımcı olabilirsin?" gibi veritabanı ya da şirket kuralı gerektirmeyen genel sohbet mesajlarında.
+
+Önceki Konuşma:
+{history_text}
+
+Kullanıcının Mesajı: "{question}"
+
+Lütfen SADECE kategori adını (SQL_VERITABANI veya BILGI_BANKASI_RAG veya GENEL_SOHBET) tek kelime olarak yaz:"""
+
+    raw_intent = ask_ollama(prompt).upper()
+    if "BILGI_BANKASI_RAG" in raw_intent or "RAG" in raw_intent:
+        return "BILGI_BANKASI_RAG"
+    if "GENEL_SOHBET" in raw_intent or "SOHBET" in raw_intent:
+        return "GENEL_SOHBET"
+    return "SQL_VERITABANI"
+
+
+def answer_with_rag_stream(
+    question: str, retrieved_chunks: list[dict], chat_history: list[dict] | None = None
+) -> Iterator[str]:
+    """
+    📚 RAG YANIT ÜRETİCİ:
+    Şirket Bilgi Bankasından bulunan doküman parçalarını (chunks) bağlam olarak LLM'e verir
+    ve sadece bu resmi kurallara dayanarak canlı akışla (streaming) yanıt üretir.
+    """
+    context_blocks = []
+    for c in retrieved_chunks:
+        context_blocks.append(f"[{c['id']} - {c['title']}]\n{c['content']}")
+    context_text = "\n\n".join(context_blocks)
+    history_text = format_chat_history(chat_history, max_turns=2)
+
+    prompt = f"""Sen TrentSepet e-ticaret şirketinin resmi Bilgi Bankası (RAG) asistanısın.
+Aşağıda şirketin resmi politika ve kural dokümanlarından bulunan ilgili bölümler verilmiştir:
+
+--- ŞİRKET BİLGİ BANKASI DOKÜMANLARI ---
+{context_text}
+----------------------------------------
+
+Önceki Konuşma:
+{history_text}
+
+Kullanıcının Sorusu: "{question}"
+
+Kurallar:
+1. Kullanıcının sorusunu YALNIZCA yukarıdaki Şirket Bilgi Bankası dokümanlarındaki bilgilere dayanarak yanıtla.
+2. Dokümanlarda geçen gün sayılarını, yüzdeleri ve kuralları net ve maddeli bir Türkçe ile açıkla.
+3. Hangi dokümandan (`DOC-01`, `DOC-02` vb.) yararlandığını cevabın içinde parantez içinde belirt.
+
+Cevap:"""
+
+    return ask_ollama_stream(prompt)
+
+
+def answer_general_chat_stream(question: str, chat_history: list[dict] | None = None) -> Iterator[str]:
+    """
+    💬 GENEL SOHBET YANIT ÜRETİCİ:
+    Selamlaşma ve genel sorulara SQL çalıştırmadan sıcak ve yardımcı bir yanıt üretir.
+    """
+    history_text = format_chat_history(chat_history, max_turns=2)
+    prompt = f"""Sen TrentSepet E-Ticaret ve Pazaryeri Analitik Asistanısın.
+Görevin yöneticilere ve satıcılara iki konuda yardımcı olmaktır:
+1. 9 tablolu pazaryeri veritabanı üzerinde (Siparişler, Ürünler, Kategoriler, Satıcılar, Müşteriler, Kargolar, İadeler, Kuponlar, Müşteri Yorumları) SQL analizi ve grafikler üretmek.
+2. TrentSepet Şirket Bilgi Bankası (RAG) üzerinden iade kuralları, kargo SLA cezaları, satıcı puan barajları ve hak ediş ödeme kurallarını açıklamak.
+
+Önceki Konuşma:
+{history_text}
+
+Kullanıcının Mesajı: "{question}"
+
+Lütfen kullanıcıya kısa, samimi ve profesyonel bir Türkçe ile yanıt ver ve örnek olarak neler sorabileceğini kısaca hatırlat:"""
+
+    return ask_ollama_stream(prompt)
+
+
 def clean_sql(raw_response: str) -> str:
     """Modelin cevabındaki ```sql ... ``` işaretlerini temizleyip saf SQL sorgusunu alır."""
     match = re.search(r"```(?:sql)?\s*(.*?)\s*```", raw_response, re.DOTALL | re.IGNORECASE)
@@ -91,7 +196,6 @@ def validate_sql_safety(sql_query: str) -> tuple[bool, str]:
     """
     🛡️ GÜVENLİK KALKANI:
     Üretilen SQL sorgusunun sadece veri okuma (SELECT / WITH) yaptığından emin olur.
-    Veri silme veya değiştirme (DROP, DELETE, UPDATE vb.) girişimlerini engeller.
     """
     cleaned = sql_query.strip()
     if not cleaned:
@@ -115,9 +219,7 @@ def validate_sql_safety(sql_query: str) -> tuple[bool, str]:
 def format_chat_history(chat_history: list[dict] | None, max_turns: int = 3) -> str:
     """
     🗂️ KONUŞMA HAFIZASI (CONVERSATIONAL MEMORY):
-    Son `max_turns` (3) konuşmadaki kullanıcı sorusunu, üretilen SQL'i ve kısa cevabı
-    metin haline getirir ki model "peki onun puanı kaç?", "sadece İstanbul için göster"
-    gibi takip sorularını (follow-up questions) anlayabilsin.
+    Son `max_turns` (3) konuşmadaki kullanıcı sorusunu, üretilen SQL'i ve kısa cevabı metin haline getirir.
     """
     if not chat_history:
         return "Önceki konuşma yok (Bu ilk soru)."
@@ -293,12 +395,35 @@ def summarize_results_stream(
 
 
 def ask_assistant(question: str, chat_history: list[dict] | None = None) -> dict | None:
-    """Tek bir soruyu uçtan uca (Hafıza -> SQL -> Güvenlik/Düzeltme -> Canlı Türkçe Cevap) işler."""
-    schema = get_db_schema()
-
+    """Tek bir soruyu uçtan uca (Router Ajan -> SQL veya RAG veya Sohbet -> Canlı Cevap) işler."""
     print(f"\n❓ SORU: {question}")
     print("-" * 60)
 
+    intent = classify_intent(question, chat_history=chat_history)
+    print(f"🔀 Yönlendirici Ajan (Router) Kararı: {intent}\n")
+
+    if intent == "BILGI_BANKASI_RAG":
+        chunks = retrieve_relevant_chunks(question, top_k=2)
+        print(f"📚 RAG Bulunan Dokümanlar: {[c['id'] + ' ' + c['title'] for c in chunks]}\n")
+        print("🤖 Asistanın Yanıtı: ", end="", flush=True)
+        parts = []
+        for token in answer_with_rag_stream(question, chunks, chat_history=chat_history):
+            print(token, end="", flush=True)
+            parts.append(token)
+        print("\n" + "=" * 60)
+        return {"intent": intent, "answer": "".join(parts).strip(), "sql": ""}
+
+    if intent == "GENEL_SOHBET":
+        print("🤖 Asistanın Yanıtı: ", end="", flush=True)
+        parts = []
+        for token in answer_general_chat_stream(question, chat_history=chat_history):
+            print(token, end="", flush=True)
+            parts.append(token)
+        print("\n" + "=" * 60)
+        return {"intent": intent, "answer": "".join(parts).strip(), "sql": ""}
+
+    # Varsayılan: SQL_VERITABANI
+    schema = get_db_schema()
     try:
         sql_query, columns, rows, attempts_log = execute_with_self_correction(
             question, schema, chat_history=chat_history
@@ -320,7 +445,6 @@ def ask_assistant(question: str, chat_history: list[dict] | None = None) -> dict
         print(f"❌ SQL Çalıştırma Hatası: {e}")
         return None
 
-    # 3. Adım: Sonucu canlı akışla (streaming) Türkçe yorumla
     print("🤖 3. Asistanın Yorumu: ", end="", flush=True)
     full_answer_parts = []
     for token in summarize_results_stream(question, sql_query, columns, rows[:25]):
@@ -329,6 +453,7 @@ def ask_assistant(question: str, chat_history: list[dict] | None = None) -> dict
     print("\n" + "=" * 60)
 
     return {
+        "intent": intent,
         "sql": sql_query,
         "answer": "".join(full_answer_parts).strip(),
     }
@@ -337,14 +462,8 @@ def ask_assistant(question: str, chat_history: list[dict] | None = None) -> dict
 if __name__ == "__main__":
     init_db()
 
-    print("\n🛒 TrentSepet Analitik Asistanı (Konuşma Hafızalı & Canlı Akışlı) Başlatıldı!")
+    print("\n🛒 TrentSepet Analitik Asistanı (Router Ajan + RAG + SQL + Hafıza) Başlatıldı!")
     cli_history: list[dict] = []
-
-    ornek_soru = "En çok hangi kategoriden ürün satıldı?"
-    res = ask_assistant(ornek_soru, chat_history=cli_history)
-    if res:
-        cli_history.append({"role": "user", "content": ornek_soru})
-        cli_history.append({"role": "assistant", "content": res["answer"], "sql": res["sql"]})
 
     while True:
         kullanici_sorusu = input("\nSormak istediğiniz soru (Çıkmak için 'q' yazın): ").strip()
@@ -354,4 +473,4 @@ if __name__ == "__main__":
         res = ask_assistant(kullanici_sorusu, chat_history=cli_history)
         if res:
             cli_history.append({"role": "user", "content": kullanici_sorusu})
-            cli_history.append({"role": "assistant", "content": res["answer"], "sql": res["sql"]})
+            cli_history.append({"role": "assistant", "content": res["answer"], "sql": res.get("sql", "")})
