@@ -26,10 +26,10 @@ FORBIDDEN_SQL_KEYWORDS = {
 }
 
 
-def ask_ollama(prompt: str) -> str:
+def ask_ollama(prompt: str, model_name: str | None = None) -> str:
     """Yerel çalışan Ollama modeline metin (prompt) gönderir ve cevabın tamamını tek seferde döndürür."""
     payload = {
-        "model": MODEL_NAME,
+        "model": model_name or MODEL_NAME,
         "prompt": prompt,
         "stream": False,
         "options": {
@@ -313,6 +313,7 @@ def question_to_sql(
     schema: str,
     chat_history: list[dict] | None = None,
     few_shot_examples: list[dict] | None = None,
+    model_name: str | None = None,
 ) -> str:
     """1. ADIM: Kullanıcının Türkçe sorusunu, konuşma hafızasını ve en benzer Few-Shot altın SQL örneklerini kullanarak SQL'e çevirir."""
     history_text = format_chat_history(chat_history)
@@ -355,11 +356,17 @@ Tablolar Arası İlişkiler ve Önemli Kurallar:
 Kullanıcının Yeni Sorusu: {question}
 SQL Sorgusu:"""
 
-    raw_sql = ask_ollama(prompt)
+    raw_sql = ask_ollama(prompt, model_name=model_name)
     return clean_sql(raw_sql)
 
 
-def fix_sql_query(question: str, schema: str, failed_sql: str, error_message: str) -> str:
+def fix_sql_query(
+    question: str,
+    schema: str,
+    failed_sql: str,
+    error_message: str,
+    model_name: str | None = None,
+) -> str:
     """
     🔄 KENDİ KENDİNİ DÜZELTME (SELF-CORRECTION):
     Eğer üretilen SQL sorgusu SQLite'ta hata verirse, hatayı ve şemayı modele geri gönderip düzeltmesini ister.
@@ -379,7 +386,7 @@ SQLite veritabanında çalıştırılırken şu hatayı verdi:
 Lütfen tablo ve sütun isimlerini şemadan dikkatlice kontrol et ve bu hatayı düzelterek SADECE geçerli SQLite SELECT sorgusunu yaz. Açıklama yazma.
 Düzeltilmiş SQL Sorgusu:"""
 
-    raw_sql = ask_ollama(prompt)
+    raw_sql = ask_ollama(prompt, model_name=model_name)
     return clean_sql(raw_sql)
 
 
@@ -407,6 +414,7 @@ def execute_with_self_correction(
     initial_sql: str | None = None,
     max_retries: int = 3,
     chat_history: list[dict] | None = None,
+    model_name: str | None = None,
 ) -> tuple[str, list[str], list[tuple], list[dict]]:
     """
     Soruyu SQL'e çevirip çalıştırır. Eğer SQLite hatası oluşursa max_retries (3) defaya kadar
@@ -415,7 +423,7 @@ def execute_with_self_correction(
     sql_query = (
         initial_sql
         if initial_sql is not None
-        else question_to_sql(question, schema, chat_history=chat_history)
+        else question_to_sql(question, schema, chat_history=chat_history, model_name=model_name)
     )
     attempts_log: list[dict] = []
 
@@ -435,7 +443,9 @@ def execute_with_self_correction(
                 }
             )
             if attempt < max_retries:
-                sql_query = fix_sql_query(question, schema, sql_query, error_msg)
+                sql_query = fix_sql_query(
+                    question, schema, sql_query, error_msg, model_name=model_name
+                )
             else:
                 raise RuntimeError(
                     f"{max_retries} deneme sonunda SQL hatası düzeltilemedi. Son hata: {error_msg}"

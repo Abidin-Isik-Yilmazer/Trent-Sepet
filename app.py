@@ -5,14 +5,17 @@ import streamlit as st
 import database
 import knowledge_base
 import main
+import evaluator
 
-# main.py, database.py ve knowledge_base.py içinde yapılan değişikliklerin
+# main.py, database.py, knowledge_base.py ve evaluator.py içinde yapılan değişikliklerin
 # sunucuyu kapatıp açmaya gerek kalmadan anında yüklenmesini sağlar
 importlib.reload(database)
 importlib.reload(knowledge_base)
 importlib.reload(main)
+importlib.reload(evaluator)
 
 from database import DB_PATH, get_db_schema, init_db, reset_db_with_mode
+from evaluator import BENCHMARK_TESTS, evaluate_single_test
 from knowledge_base import (
     KNOWLEDGE_BASE_CHUNKS,
     SQL_FEW_SHOT_EXAMPLES,
@@ -124,7 +127,7 @@ olcek_etiketi = "5.000 Siparişlik Büyük Pazaryeri Verisi" if siparis_sayisi >
 
 st.title("🛒 TrentSepet E-Ticaret ve Pazaryeri Analitik Asistanı")
 st.caption(
-    f"🔀 Yönlendirici Ajan (Router) • 📚 Bilgi Bankası (RAG) • 🗂️ Konuşma Hafızası • ⚡ Canlı Akış • "
+    f"🔀 Yönlendirici Ajan • 📚 Bilgi Bankası (RAG) • 🎯 Dinamik Few-Shot SQL • 📊 LLM Benchmark • "
     f"Model: `{MODEL_NAME}`"
 )
 
@@ -231,51 +234,148 @@ with st.sidebar:
         st.session_state.messages = []
         st.rerun()
 
-# --- SOHBET GEÇMİŞİNİ BAŞLAT ---
-if "messages" not in st.session_state:
-    st.session_state.messages = [
-        {
-            "role": "assistant",
-            "content": (
-                "Merhaba! Ben **TrentSepet Çok Araçlı (Multi-Tool) Yapay Zeka Ajanı**.\n\n"
-                "Bana sorduğunuz her soruda **🔀 Yönlendirici Ajan (Router)** devreye girer ve 3 araçtan en uygununu seçer:\n"
-                "1. **🗄️ SQL Veritabanı Aracı:** 9 pazaryeri tablosundan sayısal analiz, tablo ve grafik üretir.\n"
-                "2. **📚 Şirket Bilgi Bankası (RAG) Aracı:** İade politikası, kargo SLA cezaları, satıcı puan barajları ve komisyon kurallarını resmi dokümanlardan bulup yanıtlar.\n"
-                "3. **💬 Genel Sohbet Aracı:** Günlük sohbet ve tanıtım sorularını yanıtlar."
-            ),
-        }
-    ]
+# --- 2 ANA SEKME: 1. SOHBET ASİSTANI | 2. LLM BENCHMARK LABORATUVARI ---
+tab_chat, tab_eval = st.tabs([
+    "💬 Yapay Zeka Asistanı (Sohbet & Analiz)",
+    "📊 LLM Benchmark & Model Kıyaslama Laboratuvarı",
+])
 
-# Geçmiş mesajları ekrana çiz
-for idx, msg in enumerate(st.session_state.messages):
-    with st.chat_message(msg["role"]):
-        if "intent" in msg and msg["intent"] in INTENT_BADGES:
-            st.caption(INTENT_BADGES[msg["intent"]])
-        if "rag_chunks" in msg and msg["rag_chunks"]:
-            with st.expander(f"📚 RAG İle Bulunan Kaynak Dokümanlar ({len(msg['rag_chunks'])} Doküman)"):
-                for c in msg["rag_chunks"]:
-                    st.markdown(f"**📄 {c['id']} - {c['title']}**")
-                    st.text(c["content"])
-        if "few_shot" in msg and msg["few_shot"]:
-            with st.expander(f"🎯 LLM'e Kopya Verilen Benzer Altın SQL Örnekleri ({len(msg['few_shot'])} Few-Shot)"):
-                for ex in msg["few_shot"]:
-                    st.markdown(f"**{ex['id']} - {ex['topic']}** (*\"{ex['question']}\"*):")
-                    st.code(ex["sql"], language="sql")
-        if "attempts_log" in msg and msg["attempts_log"]:
-            with st.expander(f"🔄 Asistan {len(msg['attempts_log'])} SQL hatasını kendi kendine düzeltti"):
-                for log in msg["attempts_log"]:
-                    st.markdown(f"**Deneme {log['attempt']} Hatası:** `{log['error']}`")
-                    st.code(log["failed_sql"], language="sql")
-        if "sql" in msg and msg["sql"]:
-            with st.expander("🧠 Çalıştırılan SQL Sorgusunu Gör"):
-                st.code(msg["sql"], language="sql")
-        if "df" in msg and msg["df"] is not None:
-            df: pd.DataFrame = msg["df"]
-            st.dataframe(df, use_container_width=True, hide_index=True)
-            render_csv_download_button(df, key_suffix=f"hist_{idx}")
-            if len(df.columns) >= 2 and len(df) > 1 and pd.api.types.is_numeric_dtype(df[df.columns[1]]):
-                st.bar_chart(df.set_index(df.columns[0])[df.columns[1]])
-        st.markdown(msg["content"])
+with tab_eval:
+    st.subheader("📊 LLM Değerlendirme (Evaluation) & Model Kıyaslama Laboratuvarı")
+    st.markdown(
+        "Bu laboratuvarda **Text-to-SQL** sisteminizin doğruluğunu (**Execution Accuracy %**) ve yanıt hızını (**Latency sn**) "
+        "5 farklı zorluktaki standart sınav sorusuyla canlı olarak ölçebilir, **`qwen2.5-coder:7b`** ile **`qwen2.5-coder:3b`** "
+        "modellerini veya **Dinamik Few-Shot** özelliğinin etkisini kıyaslayabilirsiniz."
+    )
+
+    col_e1, col_e2, col_e3 = st.columns([2, 2, 2])
+    with col_e1:
+        test_model = st.selectbox(
+            "🤖 Sınava Girecek Ollama Modeli:",
+            ["qwen2.5-coder:7b", "qwen2.5-coder:3b"],
+        )
+    with col_e2:
+        test_few_shot = st.checkbox("🎯 Dinamik Few-Shot (Altın SQL Kopyası) Aktif", value=True)
+    with col_e3:
+        st.write("")
+        baslat_btn = st.button("🚀 5 Soruluk LLM Sınavını Başlat", type="primary", use_container_width=True)
+
+    if baslat_btn:
+        results = []
+        progress_bar = st.progress(0, text="Sınav başlıyor...")
+        for i, test_case in enumerate(BENCHMARK_TESTS, start=1):
+            progress_bar.progress(
+                (i - 1) / len(BENCHMARK_TESTS),
+                text=f"Soru {i}/{len(BENCHMARK_TESTS)} çözülüyor: {test_case['question']} ({test_model})",
+            )
+            res = evaluate_single_test(
+                test_case, model_name=test_model, use_few_shot=test_few_shot
+            )
+            results.append(res)
+        progress_bar.progress(1.0, text="✅ Sınav tamamlandı!")
+        st.session_state.last_benchmark = {
+            "model": test_model,
+            "few_shot": test_few_shot,
+            "results": results,
+        }
+
+    if "last_benchmark" in st.session_state:
+        bm = st.session_state.last_benchmark
+        res_list = bm["results"]
+        dogru_sayisi = sum(1 for r in res_list if r["is_correct"])
+        toplam_soru = len(res_list)
+        basari_orani = (dogru_sayisi / toplam_soru) * 100 if toplam_soru else 0
+        ort_sure = sum(r["latency_sec"] for r in res_list) / toplam_soru if toplam_soru else 0
+        toplam_retry = sum(r["retries"] for r in res_list)
+
+        st.markdown("---")
+        m1, m2, m3, m4 = st.columns(4)
+        m1.metric("🤖 Test Edilen Model", bm["model"])
+        m2.metric("🎯 Doğruluk Oranı (Accuracy)", f"%{basari_orani:.0f} ({dogru_sayisi}/{toplam_soru})")
+        m3.metric("⚡ Ortalama Yanıt Süresi", f"{ort_sure:.2f} sn")
+        m4.metric("🔄 Kendi Kendini Düzeltme", f"{toplam_retry} Kez")
+
+        bm_df = pd.DataFrame([
+            {
+                "Kod": r["id"],
+                "Zorluk": r["difficulty"],
+                "Sınav Sorusu": r["question"],
+                "Sonuç": r["status"],
+                "Süre (sn)": r["latency_sec"],
+                "Düzeltme (Retry)": r["retries"],
+                "Modelin Bulduğu Veri": r["actual_preview"],
+                "Beklenen Doğru Veri": r["expected_preview"],
+            }
+            for r in res_list
+        ])
+        st.dataframe(bm_df, use_container_width=True, hide_index=True)
+
+        with st.expander("🔍 Soru Bazlı Üretilen SQL vs Referans SQL Karşılaştırması"):
+            for r in res_list:
+                st.markdown(
+                    f"**{r['id']} ({r['difficulty']}): {r['question']}** — {r['status']} (`{r['latency_sec']} sn`)"
+                )
+                c_sql1, c_sql2 = st.columns(2)
+                with c_sql1:
+                    st.caption("🧠 Modelin Ürettiği SQL:")
+                    st.code(r["generated_sql"], language="sql")
+                with c_sql2:
+                    st.caption("🏆 Referans (Altın) SQL:")
+                    st.code(r["expected_sql"], language="sql")
+    else:
+        st.info(
+            "💡 Yukarıdan modeli seçip **'🚀 5 Soruluk LLM Sınavını Başlat'** butonuna tıklayarak "
+            "canlı doğruluk ve hız testini başlatabilirsiniz."
+        )
+
+with tab_chat:
+    # --- SOHBET GEÇMİŞİNİ BAŞLAT ---
+    if "messages" not in st.session_state:
+        st.session_state.messages = [
+            {
+                "role": "assistant",
+                "content": (
+                    "Merhaba! Ben **TrentSepet Çok Araçlı (Multi-Tool) Yapay Zeka Ajanı**.\n\n"
+                    "Bana sorduğunuz her soruda **🔀 Yönlendirici Ajan (Router)** devreye girer ve 3 araçtan en uygununu seçer:\n"
+                    "1. **🗄️ SQL Veritabanı Aracı:** 9 pazaryeri tablosundan sayısal analiz, tablo ve grafik üretir.\n"
+                    "2. **📚 Şirket Bilgi Bankası (RAG) Aracı:** İade politikası, kargo SLA cezaları, satıcı puan barajları ve komisyon kurallarını resmi dokümanlardan bulup yanıtlar.\n"
+                    "3. **💬 Genel Sohbet Aracı:** Günlük sohbet ve tanıtım sorularını yanıtlar."
+                ),
+            }
+        ]
+
+    # Geçmiş mesajları ekrana çiz
+    for idx, msg in enumerate(st.session_state.messages):
+        with st.chat_message(msg["role"]):
+            if "intent" in msg and msg["intent"] in INTENT_BADGES:
+                st.caption(INTENT_BADGES[msg["intent"]])
+            if "rag_chunks" in msg and msg["rag_chunks"]:
+                with st.expander(f"📚 RAG İle Bulunan Kaynak Dokümanlar ({len(msg['rag_chunks'])} Doküman)"):
+                    for c in msg["rag_chunks"]:
+                        st.markdown(f"**📄 {c['id']} - {c['title']}**")
+                        st.text(c["content"])
+            if "few_shot" in msg and msg["few_shot"]:
+                with st.expander(
+                    f"🎯 LLM'e Kopya Verilen Benzer Altın SQL Örnekleri ({len(msg['few_shot'])} Few-Shot)"
+                ):
+                    for ex in msg["few_shot"]:
+                        st.markdown(f"**{ex['id']} - {ex['topic']}** (*\"{ex['question']}\"*):")
+                        st.code(ex["sql"], language="sql")
+            if "attempts_log" in msg and msg["attempts_log"]:
+                with st.expander(f"🔄 Asistan {len(msg['attempts_log'])} SQL hatasını kendi kendine düzeltti"):
+                    for log in msg["attempts_log"]:
+                        st.markdown(f"**Deneme {log['attempt']} Hatası:** `{log['error']}`")
+                        st.code(log["failed_sql"], language="sql")
+            if "sql" in msg and msg["sql"]:
+                with st.expander("🧠 Çalıştırılan SQL Sorgusunu Gör"):
+                    st.code(msg["sql"], language="sql")
+            if "df" in msg and msg["df"] is not None:
+                df: pd.DataFrame = msg["df"]
+                st.dataframe(df, use_container_width=True, hide_index=True)
+                render_csv_download_button(df, key_suffix=f"hist_{idx}")
+                if len(df.columns) >= 2 and len(df) > 1 and pd.api.types.is_numeric_dtype(df[df.columns[1]]):
+                    st.bar_chart(df.set_index(df.columns[0])[df.columns[1]])
+            st.markdown(msg["content"])
 
 # --- KULLANICI SORUSU GİRİŞİ ---
 kullanici_girdisi = st.chat_input("Veritabanı analizi, şirket kuralı (RAG) veya takip sorunuzu yazın...")
@@ -285,143 +385,144 @@ if aktif_soru:
     onceki_gecmis = list(st.session_state.messages)
 
     st.session_state.messages.append({"role": "user", "content": aktif_soru})
-    with st.chat_message("user"):
-        st.markdown(aktif_soru)
+    with tab_chat:
+        with st.chat_message("user"):
+            st.markdown(aktif_soru)
 
-    with st.chat_message("assistant"):
-        try:
-            with st.spinner("🔀 Yönlendirici Ajan (Router) sorunun niyetini analiz ediyor..."):
-                intent = classify_intent(aktif_soru, chat_history=onceki_gecmis)
-        except Exception as e:
-            uyari = (
-                "⚠️ **Ollama yapay zeka motoruna bağlanılamadı!**\n\n"
-                "Lütfen Windows Başlat menüsünden **Ollama** uygulamasının açık olduğundan emin olun "
-                f"(`http://localhost:11434`).\n\n*Teknik Detay: `{e}`*"
-            )
-            st.warning(uyari)
-            st.session_state.messages.append({"role": "assistant", "content": uyari})
-            st.stop()
-
-        st.caption(INTENT_BADGES.get(intent, ""))
-
-        # --- ROTA 1: ŞİRKET BİLGİ BANKASI (RAG) ---
-        if intent == "BILGI_BANKASI_RAG":
-            retrieved_chunks = retrieve_relevant_chunks(aktif_soru, top_k=2)
-            with st.expander(
-                f"📚 RAG İle Bulunan Kaynak Dokümanlar ({len(retrieved_chunks)} Doküman)", expanded=True
-            ):
-                for c in retrieved_chunks:
-                    st.markdown(f"**📄 {c['id']} - {c['title']}**")
-                    st.text(c["content"])
-
-            yorum = st.write_stream(
-                answer_with_rag_stream(aktif_soru, retrieved_chunks, chat_history=onceki_gecmis)
-            )
-            st.session_state.messages.append(
-                {
-                    "role": "assistant",
-                    "intent": intent,
-                    "rag_chunks": retrieved_chunks,
-                    "content": str(yorum),
-                }
-            )
-
-        # --- ROTA 2: GENEL SOHBET ---
-        elif intent == "GENEL_SOHBET":
-            yorum = st.write_stream(
-                answer_general_chat_stream(aktif_soru, chat_history=onceki_gecmis)
-            )
-            st.session_state.messages.append(
-                {
-                    "role": "assistant",
-                    "intent": intent,
-                    "content": str(yorum),
-                }
-            )
-
-        # --- ROTA 3: SQL VERİTABANI ANALİZİ ---
-        else:
-            schema = get_db_schema()
-            secilen_few_shot = retrieve_few_shot_examples(aktif_soru, top_k=2)
-            with st.expander(
-                f"🎯 LLM'e Kopya Verilen Benzer Altın SQL Örnekleri ({len(secilen_few_shot)} Few-Shot)",
-                expanded=False,
-            ):
-                for ex in secilen_few_shot:
-                    st.markdown(f"**{ex['id']} - {ex['topic']}** (*\"{ex['question']}\"*):")
-                    st.code(ex["sql"], language="sql")
-
+        with st.chat_message("assistant"):
             try:
-                with st.spinner("1/3 • Few-Shot örnekleri, hafıza ve şema incelenerek SQL üretiliyor (Ollama)..."):
-                    initial_sql = question_to_sql(
-                        aktif_soru,
-                        schema,
-                        chat_history=onceki_gecmis,
-                        few_shot_examples=secilen_few_shot,
-                    )
+                with st.spinner("🔀 Yönlendirici Ajan (Router) sorunun niyetini analiz ediyor..."):
+                    intent = classify_intent(aktif_soru, chat_history=onceki_gecmis)
+            except Exception as e:
+                uyari = (
+                    "⚠️ **Ollama yapay zeka motoruna bağlanılamadı!**\n\n"
+                    "Lütfen Windows Başlat menüsünden **Ollama** uygulamasının açık olduğundan emin olun "
+                    f"(`http://localhost:11434`).\n\n*Teknik Detay: `{e}`*"
+                )
+                st.warning(uyari)
+                st.session_state.messages.append({"role": "assistant", "content": uyari})
+                st.stop()
 
-                with st.spinner("2/3 • Güvenlik kontrolü yapılıyor ve sorgu çalıştırılıyor..."):
-                    sql_query, columns, rows, attempts_log = execute_with_self_correction(
-                        aktif_soru, schema, initial_sql=initial_sql, chat_history=onceki_gecmis
-                    )
-                    df = pd.DataFrame(rows, columns=columns)
+            st.caption(INTENT_BADGES.get(intent, ""))
 
-                if attempts_log:
-                    with st.expander(
-                        f"🔄 Asistan {len(attempts_log)} SQL hatasını kendi kendine düzeltti!", expanded=True
-                    ):
-                        for log in attempts_log:
-                            st.markdown(f"**Deneme {log['attempt']} Hatası:** `{log['error']}`")
-                            st.code(log["failed_sql"], language="sql")
+            # --- ROTA 1: ŞİRKET BİLGİ BANKASI (RAG) ---
+            if intent == "BILGI_BANKASI_RAG":
+                retrieved_chunks = retrieve_relevant_chunks(aktif_soru, top_k=2)
+                with st.expander(
+                    f"📚 RAG İle Bulunan Kaynak Dokümanlar ({len(retrieved_chunks)} Doküman)", expanded=True
+                ):
+                    for c in retrieved_chunks:
+                        st.markdown(f"**📄 {c['id']} - {c['title']}**")
+                        st.text(c["content"])
 
-                with st.expander("🧠 Çalıştırılan SQL Sorgusunu Gör", expanded=True):
-                    st.code(sql_query, language="sql")
-
-                st.dataframe(df, use_container_width=True, hide_index=True)
-                render_csv_download_button(df, key_suffix=f"live_{len(st.session_state.messages)}")
-
-                if len(df.columns) >= 2 and len(df) > 1 and pd.api.types.is_numeric_dtype(df[df.columns[1]]):
-                    st.bar_chart(df.set_index(df.columns[0])[df.columns[1]])
-
-                ozet_satirlari = rows[:25]
                 yorum = st.write_stream(
-                    summarize_results_stream(aktif_soru, sql_query, columns, ozet_satirlari)
+                    answer_with_rag_stream(aktif_soru, retrieved_chunks, chat_history=onceki_gecmis)
+                )
+                st.session_state.messages.append(
+                    {
+                        "role": "assistant",
+                        "intent": intent,
+                        "rag_chunks": retrieved_chunks,
+                        "content": str(yorum),
+                    }
                 )
 
+            # --- ROTA 2: GENEL SOHBET ---
+            elif intent == "GENEL_SOHBET":
+                yorum = st.write_stream(
+                    answer_general_chat_stream(aktif_soru, chat_history=onceki_gecmis)
+                )
                 st.session_state.messages.append(
                     {
                         "role": "assistant",
                         "intent": intent,
                         "content": str(yorum),
-                        "sql": sql_query,
-                        "df": df,
-                        "attempts_log": attempts_log,
-                        "few_shot": secilen_few_shot,
                     }
                 )
-            except PermissionError as pe:
-                guvenlik_mesaji = f"🛡️ **{pe}**"
-                st.error(guvenlik_mesaji)
-                with st.expander("🧠 Engellenen SQL Sorgusunu Gör", expanded=True):
-                    st.code(initial_sql, language="sql")
-                st.session_state.messages.append(
-                    {
-                        "role": "assistant",
-                        "intent": intent,
-                        "content": guvenlik_mesaji,
-                        "sql": initial_sql,
-                    }
-                )
-            except Exception as e:
-                hata_mesaji = f"❌ **SQL Çalıştırma Hatası:** `{e}`"
-                st.error(hata_mesaji)
-                with st.expander("🧠 Son Denenen SQL Sorgusunu Gör", expanded=True):
-                    st.code(initial_sql, language="sql")
-                st.session_state.messages.append(
-                    {
-                        "role": "assistant",
-                        "intent": intent,
-                        "content": hata_mesaji,
-                        "sql": initial_sql,
-                    }
-                )
+
+            # --- ROTA 3: SQL VERİTABANI ANALİZİ ---
+            else:
+                schema = get_db_schema()
+                secilen_few_shot = retrieve_few_shot_examples(aktif_soru, top_k=2)
+                with st.expander(
+                    f"🎯 LLM'e Kopya Verilen Benzer Altın SQL Örnekleri ({len(secilen_few_shot)} Few-Shot)",
+                    expanded=False,
+                ):
+                    for ex in secilen_few_shot:
+                        st.markdown(f"**{ex['id']} - {ex['topic']}** (*\"{ex['question']}\"*):")
+                        st.code(ex["sql"], language="sql")
+
+                try:
+                    with st.spinner("1/3 • Few-Shot örnekleri, hafıza ve şema incelenerek SQL üretiliyor (Ollama)..."):
+                        initial_sql = question_to_sql(
+                            aktif_soru,
+                            schema,
+                            chat_history=onceki_gecmis,
+                            few_shot_examples=secilen_few_shot,
+                        )
+
+                    with st.spinner("2/3 • Güvenlik kontrolü yapılıyor ve sorgu çalıştırılıyor..."):
+                        sql_query, columns, rows, attempts_log = execute_with_self_correction(
+                            aktif_soru, schema, initial_sql=initial_sql, chat_history=onceki_gecmis
+                        )
+                        df = pd.DataFrame(rows, columns=columns)
+
+                    if attempts_log:
+                        with st.expander(
+                            f"🔄 Asistan {len(attempts_log)} SQL hatasını kendi kendine düzeltti!", expanded=True
+                        ):
+                            for log in attempts_log:
+                                st.markdown(f"**Deneme {log['attempt']} Hatası:** `{log['error']}`")
+                                st.code(log["failed_sql"], language="sql")
+
+                    with st.expander("🧠 Çalıştırılan SQL Sorgusunu Gör", expanded=True):
+                        st.code(sql_query, language="sql")
+
+                    st.dataframe(df, use_container_width=True, hide_index=True)
+                    render_csv_download_button(df, key_suffix=f"live_{len(st.session_state.messages)}")
+
+                    if len(df.columns) >= 2 and len(df) > 1 and pd.api.types.is_numeric_dtype(df[df.columns[1]]):
+                        st.bar_chart(df.set_index(df.columns[0])[df.columns[1]])
+
+                    ozet_satirlari = rows[:25]
+                    yorum = st.write_stream(
+                        summarize_results_stream(aktif_soru, sql_query, columns, ozet_satirlari)
+                    )
+
+                    st.session_state.messages.append(
+                        {
+                            "role": "assistant",
+                            "intent": intent,
+                            "content": str(yorum),
+                            "sql": sql_query,
+                            "df": df,
+                            "attempts_log": attempts_log,
+                            "few_shot": secilen_few_shot,
+                        }
+                    )
+                except PermissionError as pe:
+                    guvenlik_mesaji = f"🛡️ **{pe}**"
+                    st.error(guvenlik_mesaji)
+                    with st.expander("🧠 Engellenen SQL Sorgusunu Gör", expanded=True):
+                        st.code(initial_sql, language="sql")
+                    st.session_state.messages.append(
+                        {
+                            "role": "assistant",
+                            "intent": intent,
+                            "content": guvenlik_mesaji,
+                            "sql": initial_sql,
+                        }
+                    )
+                except Exception as e:
+                    hata_mesaji = f"❌ **SQL Çalıştırma Hatası:** `{e}`"
+                    st.error(hata_mesaji)
+                    with st.expander("🧠 Son Denenen SQL Sorgusunu Gör", expanded=True):
+                        st.code(initial_sql, language="sql")
+                    st.session_state.messages.append(
+                        {
+                            "role": "assistant",
+                            "intent": intent,
+                            "content": hata_mesaji,
+                            "sql": initial_sql,
+                        }
+                    )
