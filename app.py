@@ -6,7 +6,7 @@ from main import (
     MODEL_NAME,
     execute_with_self_correction,
     question_to_sql,
-    summarize_results,
+    summarize_results_stream,
 )
 
 # Sayfa yapılandırması
@@ -98,8 +98,8 @@ olcek_etiketi = "5.000 Siparişlik Büyük Pazaryeri Verisi" if siparis_sayisi >
 
 st.title("🛒 TrentSepet E-Ticaret ve Pazaryeri Analitik Asistanı")
 st.caption(
-    f"Seviye 5 (📈 {olcek_etiketi} & 📥 CSV/Excel Rapor İndirme) • "
-    f"Model: `{MODEL_NAME}` (Ollama) • Veritabanı: `SQLite`"
+    f"🗂️ Konuşma Hafızası (Multi-Turn Memory) & ⚡ Canlı Akış (Token Streaming) • "
+    f"Ölçek: `{olcek_etiketi}` • Model: `{MODEL_NAME}` (Ollama)"
 )
 
 col1, col2, col3, col4, col5, col6 = st.columns(6)
@@ -122,7 +122,7 @@ st.divider()
 
 # --- SOL MENÜ (SIDEBAR) ---
 with st.sidebar:
-    st.header("📈 Veri Seti Ölçeği (Seviye 5)")
+    st.header("📈 Veri Seti Ölçeği")
     st.caption(f"Aktif Veri: **{siparis_sayisi:,} Sipariş**")
     col_btn1, col_btn2 = st.columns(2)
     with col_btn1:
@@ -137,20 +137,24 @@ with st.sidebar:
             st.rerun()
 
     st.divider()
-    st.header("💡 Pazaryeri Örnek Soruları")
+    st.header("💡 Örnek & Hafıza Soruları")
+    st.caption("Önce 1. soruyu, hemen ardından 2. takip sorusunu tıklayarak hafızayı test edin:")
+
     ornek_sorular = [
-        "En çok hangi kategoriden ürün satıldı?",
+        "1️⃣ En çok ciro yapan ilk 5 satıcı mağaza hangileri?",
+        "2️⃣ (Takip Sorusu) Peki sadece İstanbul'daki satıcılar için aynı listeyi getir",
+        "Kategorilere göre toplam satılan ürün adedi nedir?",
         "Kargo firmalarına göre toplam gecikme gün sayısı nedir?",
         "İade nedenlerine göre iade sayısı ve toplam iade tutarı nedir?",
-        "En çok ciro yapan ilk 10 satıcı mağaza hangileri?",
-        "Şehirlere göre toplam sipariş sayısı ve toplam ciro nedir?",
         "Kupon kodlarına göre kullanım sayısı ve toplam indirim tutarı nedir?",
     ]
 
     secilen_ornek_soru = None
     for soru in ornek_sorular:
         if st.button(soru, use_container_width=True):
-            secilen_ornek_soru = soru
+            # Başındaki 1️⃣, 2️⃣ (Takip Sorusu) etiketlerini temizleyip gönderelim
+            temiz_soru = soru.replace("1️⃣ ", "").replace("2️⃣ (Takip Sorusu) ", "")
+            secilen_ornek_soru = temiz_soru
 
     st.divider()
     st.header("🛡️ Güvenlik Testi")
@@ -177,7 +181,7 @@ with st.sidebar:
     st.caption(f"Toplam **{toplam_satir:,}** kayıt (İlk {len(onizleme_df)} kayıt gösteriliyor)")
     st.dataframe(onizleme_df, use_container_width=True, hide_index=True)
 
-    if st.button("🗑️ Sohbet Geçmişini Temizle", use_container_width=True):
+    if st.button("🗑️ Sohbet Geçmişini (Hafızayı) Temizle", use_container_width=True):
         st.session_state.messages = []
         st.rerun()
 
@@ -187,9 +191,10 @@ if "messages" not in st.session_state:
         {
             "role": "assistant",
             "content": (
-                "Merhaba! Ben **TrentSepet Pazaryeri Veri Asistanı (Seviye 5)**.\n\n"
-                "Sol menüden **🚀 5.000 Sipariş (Büyük Veri)** veya **🧪 12 Sipariş (Küçük Test)** ölçeğini seçebilir, "
-                "sorduğunuz soruların sonuç tablolarını **📥 CSV / Excel** olarak bilgisayarınıza indirebilirsiniz!"
+                "Merhaba! Ben **TrentSepet Pazaryeri Veri Asistanı**.\n\n"
+                "🧠 **Yeni LLM Özellikleri Aktif:**\n"
+                "- **🗂️ Konuşma Hafızası (Conversational Memory):** Artık bir soru sorduktan sonra *'Peki sadece İstanbul için göster'* veya *'Onun satıcı puanı kaç?'* gibi takip soruları sorabilirsiniz!\n"
+                "- **⚡ Canlı Akış (Token Streaming):** Yorumlarım artık üretildiği anda kelime kelime canlı olarak ekrana akıyor."
             ),
         }
     ]
@@ -214,10 +219,13 @@ for idx, msg in enumerate(st.session_state.messages):
                 st.bar_chart(df.set_index(df.columns[0])[df.columns[1]])
 
 # --- KULLANICI SORUSU GİRİŞİ ---
-kullanici_girdisi = st.chat_input("Pazaryeri veritabanına sormak istediğiniz soruyu yazın...")
+kullanici_girdisi = st.chat_input("Sorunuzu veya önceki sorunun devamını (takip sorusu) yazın...")
 aktif_soru = secilen_ornek_soru or kullanici_girdisi
 
 if aktif_soru:
+    # Yeni soruyu eklemeden önceki geçmişi (hafızayı) kopyala
+    onceki_gecmis = list(st.session_state.messages)
+
     st.session_state.messages.append({"role": "user", "content": aktif_soru})
     with st.chat_message("user"):
         st.markdown(aktif_soru)
@@ -226,8 +234,8 @@ if aktif_soru:
         schema = get_db_schema()
 
         try:
-            with st.spinner("1/3 • Soru 9 tablolu pazaryeri şemasına göre SQL'e çevriliyor (Ollama)..."):
-                initial_sql = question_to_sql(aktif_soru, schema)
+            with st.spinner("1/3 • Konuşma hafızası ve şema incelenerek SQL üretiliyor (Ollama)..."):
+                initial_sql = question_to_sql(aktif_soru, schema, chat_history=onceki_gecmis)
         except Exception as e:
             uyari = (
                 "⚠️ **Ollama yapay zeka motoruna bağlanılamadı!**\n\n"
@@ -241,7 +249,7 @@ if aktif_soru:
         try:
             with st.spinner("2/3 • Güvenlik kontrolü yapılıyor ve sorgu çalıştırılıyor..."):
                 sql_query, columns, rows, attempts_log = execute_with_self_correction(
-                    aktif_soru, schema, initial_sql=initial_sql
+                    aktif_soru, schema, initial_sql=initial_sql, chat_history=onceki_gecmis
                 )
                 df = pd.DataFrame(rows, columns=columns)
 
@@ -257,21 +265,19 @@ if aktif_soru:
             st.dataframe(df, use_container_width=True, hide_index=True)
             render_csv_download_button(df, key_suffix=f"live_{len(st.session_state.messages)}")
 
-            # Eğer tabloda en az 2 sütun varsa ve 2. sütun sayısalsa otomatik grafik çiz
             if len(df.columns) >= 2 and len(df) > 1 and pd.api.types.is_numeric_dtype(df[df.columns[1]]):
                 st.bar_chart(df.set_index(df.columns[0])[df.columns[1]])
 
-            with st.spinner("3/3 • Sonuçlar Türkçe olarak yorumlanıyor..."):
-                # Büyük tablolarda LLM'e tüm 1000 satırı değil ilk 25 satırı göndererek hızlı özetleme sağlıyoruz
-                ozet_satirlari = rows[:25]
-                yorum = summarize_results(aktif_soru, sql_query, columns, ozet_satirlari)
-
-            st.markdown(yorum)
+            # 3. ADIM: ⚡ CANLI AKIŞ (TOKEN STREAMING) İLE YORUMLAMA
+            ozet_satirlari = rows[:25]
+            yorum = st.write_stream(
+                summarize_results_stream(aktif_soru, sql_query, columns, ozet_satirlari)
+            )
 
             st.session_state.messages.append(
                 {
                     "role": "assistant",
-                    "content": yorum,
+                    "content": str(yorum),
                     "sql": sql_query,
                     "df": df,
                     "attempts_log": attempts_log,
