@@ -13,7 +13,12 @@ importlib.reload(knowledge_base)
 importlib.reload(main)
 
 from database import DB_PATH, get_db_schema, init_db, reset_db_with_mode
-from knowledge_base import KNOWLEDGE_BASE_CHUNKS, retrieve_relevant_chunks
+from knowledge_base import (
+    KNOWLEDGE_BASE_CHUNKS,
+    SQL_FEW_SHOT_EXAMPLES,
+    retrieve_few_shot_examples,
+    retrieve_relevant_chunks,
+)
 from main import (
     MODEL_NAME,
     answer_general_chat_stream,
@@ -192,8 +197,7 @@ with st.sidebar:
     st.header("🗄️ Veri & Bilgi Kaynakları")
     kaynak_tipi = st.radio(
         "İncelemek istediğiniz kaynak:",
-        ["9 SQL Tablosu", "6 RAG Dokümanı (Şirket Kuralları)"],
-        horizontal=True,
+        ["9 SQL Tablosu", "6 RAG Dokümanı", "10 Altın SQL (Few-Shot)"],
     )
     if kaynak_tipi == "9 SQL Tablosu":
         secilen_tablo = st.selectbox(
@@ -213,10 +217,15 @@ with st.sidebar:
         onizleme_df, toplam_satir = get_table_preview(secilen_tablo, limit=100)
         st.caption(f"Toplam **{toplam_satir:,}** kayıt (İlk {len(onizleme_df)} kayıt)")
         st.dataframe(onizleme_df, use_container_width=True, hide_index=True)
-    else:
+    elif kaynak_tipi == "6 RAG Dokümanı":
         for doc in KNOWLEDGE_BASE_CHUNKS:
             with st.expander(f"📄 {doc['id']}: {doc['title']}"):
                 st.write(doc["content"])
+    else:
+        for ex in SQL_FEW_SHOT_EXAMPLES:
+            with st.expander(f"🎯 {ex['id']}: {ex['topic']}"):
+                st.caption(f"**Örnek Soru:** {ex['question']}")
+                st.code(ex["sql"], language="sql")
 
     if st.button("🗑️ Sohbet Geçmişini (Hafızayı) Temizle", use_container_width=True):
         st.session_state.messages = []
@@ -247,6 +256,11 @@ for idx, msg in enumerate(st.session_state.messages):
                 for c in msg["rag_chunks"]:
                     st.markdown(f"**📄 {c['id']} - {c['title']}**")
                     st.text(c["content"])
+        if "few_shot" in msg and msg["few_shot"]:
+            with st.expander(f"🎯 LLM'e Kopya Verilen Benzer Altın SQL Örnekleri ({len(msg['few_shot'])} Few-Shot)"):
+                for ex in msg["few_shot"]:
+                    st.markdown(f"**{ex['id']} - {ex['topic']}** (*\"{ex['question']}\"*):")
+                    st.code(ex["sql"], language="sql")
         if "attempts_log" in msg and msg["attempts_log"]:
             with st.expander(f"🔄 Asistan {len(msg['attempts_log'])} SQL hatasını kendi kendine düzeltti"):
                 for log in msg["attempts_log"]:
@@ -328,9 +342,23 @@ if aktif_soru:
         # --- ROTA 3: SQL VERİTABANI ANALİZİ ---
         else:
             schema = get_db_schema()
+            secilen_few_shot = retrieve_few_shot_examples(aktif_soru, top_k=2)
+            with st.expander(
+                f"🎯 LLM'e Kopya Verilen Benzer Altın SQL Örnekleri ({len(secilen_few_shot)} Few-Shot)",
+                expanded=False,
+            ):
+                for ex in secilen_few_shot:
+                    st.markdown(f"**{ex['id']} - {ex['topic']}** (*\"{ex['question']}\"*):")
+                    st.code(ex["sql"], language="sql")
+
             try:
-                with st.spinner("1/3 • Konuşma hafızası ve şema incelenerek SQL üretiliyor (Ollama)..."):
-                    initial_sql = question_to_sql(aktif_soru, schema, chat_history=onceki_gecmis)
+                with st.spinner("1/3 • Few-Shot örnekleri, hafıza ve şema incelenerek SQL üretiliyor (Ollama)..."):
+                    initial_sql = question_to_sql(
+                        aktif_soru,
+                        schema,
+                        chat_history=onceki_gecmis,
+                        few_shot_examples=secilen_few_shot,
+                    )
 
                 with st.spinner("2/3 • Güvenlik kontrolü yapılıyor ve sorgu çalıştırılıyor..."):
                     sql_query, columns, rows, attempts_log = execute_with_self_correction(
@@ -368,6 +396,7 @@ if aktif_soru:
                         "sql": sql_query,
                         "df": df,
                         "attempts_log": attempts_log,
+                        "few_shot": secilen_few_shot,
                     }
                 )
             except PermissionError as pe:

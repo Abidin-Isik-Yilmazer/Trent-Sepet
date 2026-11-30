@@ -4,7 +4,7 @@ import sqlite3
 import urllib.request
 from typing import Iterator
 from database import DB_PATH, get_db_schema, init_db
-from knowledge_base import retrieve_relevant_chunks
+from knowledge_base import retrieve_few_shot_examples, retrieve_relevant_chunks
 
 # Bilgisayarımızda yerel çalışan Ollama sunucu adresi ve indirdiğimiz model
 OLLAMA_URL = "http://localhost:11434/api/generate"
@@ -294,9 +294,31 @@ def format_chat_history(chat_history: list[dict] | None, max_turns: int = 3) -> 
     return "\n".join(turns) if turns else "Önceki konuşma yok."
 
 
-def question_to_sql(question: str, schema: str, chat_history: list[dict] | None = None) -> str:
-    """1. ADIM: Kullanıcının Türkçe sorusunu (ve varsa konuşma geçmişini) kullanarak SQL sorgusuna çevirir."""
+def format_few_shot_examples(examples: list[dict]) -> str:
+    """Seçilen altın standart SQL örneklerini (Few-Shot) prompt için metne dönüştürür."""
+    if not examples:
+        return ""
+    blocks = []
+    for ex in examples:
+        blocks.append(
+            f"Örnek ({ex['id']} - {ex['topic']}):\n"
+            f"Soru: {ex['question']}\n"
+            f"SQL:\n{ex['sql']}"
+        )
+    return "\n\n".join(blocks)
+
+
+def question_to_sql(
+    question: str,
+    schema: str,
+    chat_history: list[dict] | None = None,
+    few_shot_examples: list[dict] | None = None,
+) -> str:
+    """1. ADIM: Kullanıcının Türkçe sorusunu, konuşma hafızasını ve en benzer Few-Shot altın SQL örneklerini kullanarak SQL'e çevirir."""
     history_text = format_chat_history(chat_history)
+    if few_shot_examples is None:
+        few_shot_examples = retrieve_few_shot_examples(question, top_k=2)
+    few_shot_text = format_few_shot_examples(few_shot_examples)
 
     prompt = f"""Sen uzman bir SQLite veri analistisin.
 Aşağıda bir e-ticaret ve pazaryeri veritabanının 9 tablosunun şemaları verilmiştir:
@@ -322,6 +344,10 @@ Tablolar Arası İlişkiler ve Önemli Kurallar:
 - "Ciro", "brüt ciro", "toplam satış tutarı" = `SELECT SUM(toplam_tutar) FROM siparisler`
 - "Net ciro" = ciro eksi SADECE onaylanmış iadeler:
   `SELECT (SELECT SUM(toplam_tutar) FROM siparisler) - (SELECT COALESCE(SUM(iade_tutari), 0) FROM iadeler WHERE iade_durumu = 'Onaylandı') AS net_ciro`
+
+--- BENZER ALTIN SQL ÖRNEKLERİ (FEW-SHOT REFERANSLARI) ---
+{few_shot_text}
+----------------------------------------------------------
 
 Önceki Konuşma Geçmişi (Eğer kullanıcının yeni sorusu "onun", "bu satıcının", "peki İstanbul için", "aynı listeyi..." gibi önceki soruya atıfta bulunuyorsa bu geçmişteki SQL ve cevabı referans al):
 {history_text}
