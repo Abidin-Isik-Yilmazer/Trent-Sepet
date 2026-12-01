@@ -6,9 +6,16 @@ from typing import Iterator
 from database import DB_PATH, get_db_schema, init_db
 from knowledge_base import retrieve_few_shot_examples, retrieve_relevant_chunks
 
-# Bilgisayarımızda yerel çalışan Ollama sunucu adresi ve indirdiğimiz model
+# Bilgisayarımızda yerel çalışan Ollama sunucu adresi ve indirdiğimiz modeller
 OLLAMA_URL = "http://localhost:11434/api/generate"
+AVAILABLE_MODELS = ["qwen2.5-coder:7b", "qwen2.5-coder:3b"]
 MODEL_NAME = "qwen2.5-coder:7b"
+
+# ⚡ Ollama Performans Ayarları:
+# - OLLAMA_NUM_CTX: Bellek penceresini 2048 token ile sınırlar (işlemci/RAM yükünü ciddi azaltır)
+# - OLLAMA_KEEP_ALIVE: Modeli 30 dakika boyunca RAM'de sıcak tutar (her soruda yeniden yüklemez)
+OLLAMA_NUM_CTX = 2048
+OLLAMA_KEEP_ALIVE = "30m"
 
 # Güvenlik Kalkanı: Veritabanını değiştirebilecek veya silebilecek yasaklı SQL komutları
 FORBIDDEN_SQL_KEYWORDS = {
@@ -26,14 +33,21 @@ FORBIDDEN_SQL_KEYWORDS = {
 }
 
 
-def ask_ollama(prompt: str, model_name: str | None = None) -> str:
+def ask_ollama(
+    prompt: str,
+    model_name: str | None = None,
+    num_predict: int = 256,
+) -> str:
     """Yerel çalışan Ollama modeline metin (prompt) gönderir ve cevabın tamamını tek seferde döndürür."""
     payload = {
         "model": model_name or MODEL_NAME,
         "prompt": prompt,
         "stream": False,
+        "keep_alive": OLLAMA_KEEP_ALIVE,
         "options": {
-            "temperature": 0.0
+            "temperature": 0.0,
+            "num_ctx": OLLAMA_NUM_CTX,
+            "num_predict": num_predict,
         },
     }
     data = json.dumps(payload).encode("utf-8")
@@ -47,18 +61,25 @@ def ask_ollama(prompt: str, model_name: str | None = None) -> str:
         return result.get("response", "").strip()
 
 
-def ask_ollama_stream(prompt: str) -> Iterator[str]:
+def ask_ollama_stream(
+    prompt: str,
+    model_name: str | None = None,
+    num_predict: int = 384,
+) -> Iterator[str]:
     """
     ⚡ CANLI AKIŞ (TOKEN STREAMING):
     Ollama'ya 'stream: True' gönderir ve model her bir kelime parçacığını (token)
     ürettiği anda beklemeden canlı olarak (yield ile) ekrana akıtır.
     """
     payload = {
-        "model": MODEL_NAME,
+        "model": model_name or MODEL_NAME,
         "prompt": prompt,
         "stream": True,
+        "keep_alive": OLLAMA_KEEP_ALIVE,
         "options": {
-            "temperature": 0.2
+            "temperature": 0.2,
+            "num_ctx": OLLAMA_NUM_CTX,
+            "num_predict": num_predict,
         },
     }
     data = json.dumps(payload).encode("utf-8")
@@ -80,47 +101,66 @@ def ask_ollama_stream(prompt: str) -> Iterator[str]:
                 break
 
 
-def classify_intent(question: str, chat_history: list[dict] | None = None) -> str:
+def classify_intent(
+    question: str,
+    chat_history: list[dict] | None = None,
+    model_name: str | None = None,
+) -> str:
     """
-    🔀 YÖNLENDİRİCİ AJAN (ROUTER AGENT):
-    Kullanıcının mesajını inceler ve 3 araçtan hangisinin kullanılacağına karar verir:
-    - 'SQL_VERITABANI': Satış, ciro, sipariş, müşteri, satıcı, kargo, iade, yorum sayıları/tabloları veya DELETE/DROP testleri.
-    - 'BILGI_BANKASI_RAG': Şirket kuralları, iade politikası kaç gün, kargo SLA cezaları, satıcı puan barajları, komisyon kuralları, net ciro nasıl hesaplanır gibi sözel kural/politika soruları.
-    - 'GENEL_SOHBET': Merhaba, nasılsın, teşekkürler, sen kimsin, neler yapabilirsin gibi sohbet mesajları.
+    🔀 HİBRİT HIZLI YÖNLENDİRİCİ AJAN (FAST HYBRID ROUTER):
+    1. Aşama (0.001 sn): Belirgin güvenlik testi, sohbet, şirket politikası (RAG) ve SQL analiz
+       sorularını anında sınıflandırarak gereksiz LLM beklemesini (4-6 sn) ortadan kaldırır.
+    2. Aşama (Fallback): Yalnızca gerçekten arada kalan belirsiz sorularda LLM'e danışır.
     """
     q_lower = question.lower().strip()
 
-    # Güvenlik testi sorularını doğrudan SQL aracına yönlendir ki güvenlik kalkanı test edilebilsin
+    # 1. Güvenlik testi sorularını doğrudan SQL aracına yönlendir
     if any(k in q_lower for k in ("delete ", "drop ", "truncate ", "tüm kayıtları", "siparişleri sil")):
         return "SQL_VERITABANI"
 
-    # Hızlı Sohbet Yakalayıcı: Kısa günlük sohbet ve selamlaşma ifadelerini anında GENEL_SOHBET'e yönlendir
-    sohbet_Kaliplari = (
+    # 2. Hızlı Sohbet Yakalayıcı (0.001 sn)
+    sohbet_kaliplari = (
         "merhaba", "selam", "selamlar", "nasılsın", "nasilsin", "naber", "ne haber",
-        "günaydın", "iyi günler", "iyi akşamlar", "teşekkür", "tesekkur", "sağ ol",
-        "sag ol", "eyvallah", "kolay gelsin", "kimsin", "sen kimsin", "adın ne",
+        "günaydın", "gunaydin", "iyi günler", "iyi akşamlar", "teşekkür", "tesekkur",
+        "sağ ol", "sag ol", "eyvallah", "kolay gelsin", "kimsin", "sen kimsin", "adın ne",
     )
     kelimeler = re.findall(r"[a-zçğıöşü0-9]+", q_lower)
-    if len(kelimeler) <= 5 and any(k in q_lower for k in sohbet_Kaliplari):
+    if len(kelimeler) <= 5 and any(k in q_lower for k in sohbet_kaliplari):
         return "GENEL_SOHBET"
 
+    # 3. Hızlı Şirket Bilgi Bankası (RAG) Yakalayıcı (0.001 sn)
+    rag_kaliplari = (
+        "politika", "kural", "kurallar", "sla", "gecikme cezası", "gecikme cezasi",
+        "cayma", "kaç gündür", "kac gundur", "kaç gün içinde", "kabul edilmez",
+        "altına düşerse", "altina duserse", "yıldız satıcı", "yildiz satici",
+        "hak ediş", "hakediş", "hakedis", "ne zaman yapılır", "komisyon oranları",
+        "komisyon oranlari", "maliyet paylaşım", "nasıl hesaplanır", "nasil hesaplanir",
+        "formülü", "formulu", "tanımı nedir", "istisna", "yaptırım", "askıya",
+    )
+    if any(k in q_lower for k in rag_kaliplari):
+        return "BILGI_BANKASI_RAG"
+
+    # 4. Hızlı SQL Veritabanı Analizi Yakalayıcı (0.001 sn)
+    sql_kaliplari = (
+        "en çok", "en cok", "en az", "en yüksek", "en yuksek", "en düşük", "en dusuk",
+        "toplam", "ortalama", "kaç adet", "kac adet", "kaç tane", "kac tane",
+        "kaç sipariş", "kac siparis", "kaç tl", "ciro", "gelir", "harcama",
+        "ilk 3", "ilk 5", "ilk 10", "sırala", "listele", "listeyi", "dağılım", "trend",
+        "göre", "gore", "stok", "satıcı mağaza", "satici magaza", "sadece istanbul",
+        "sadece ankara", "sadece izmir", "hangi kategori", "hangi satıcı", "hangi ürün",
+        "hangi kargo", "hangi şehir", "kaç müşteri", "kaç ürün",
+    )
+    if any(k in q_lower for k in sql_kaliplari):
+        return "SQL_VERITABANI"
+
+    # 5. Belirsiz sorularda LLM Yönlendirici (Sadece 16 token üretim sınırıyla hızlı fallback)
     history_text = format_chat_history(chat_history, max_turns=2)
     prompt = f"""Sen TrentSepet yapay zeka sisteminin Yönlendirici Ajanısın (Router Agent).
 Görevin, kullanıcının sorusunu inceleyip aşağıdaki 3 araçtan (kategoriden) SADECE BİRİNİN adını döndürmektir:
 
-1. SQL_VERITABANI
-   - Ne zaman seçilir: Veritabanındaki tablolarla ilgili sayısal analiz, kaç adet, toplam/ortalama, en çok/en az, sıralama, listeleme, satıcıların/kategorilerin/şehirlerin satışları, kargo gecikme sayıları, iade tutarları, yorum puanları veya önceki bir SQL sorusunun devamı ("peki İstanbul için", "onun puanı kaç") sorulduğunda.
-
-2. BILGI_BANKASI_RAG
-   - Ne zaman seçilir: Şirket politikaları, kuralları ve prosedürleri sorulduğunda. Örneğin:
-     * "İade süresi kaç gündür? Hangi ürünlerde iade kabul edilmez?"
-     * "Kargo gecikme cezası (SLA) kuralları nedir?"
-     * "Satıcı puanı 8.0 veya 7.0 altına düşerse ne olur? Yıldız satıcı rozeti şartı nedir?"
-     * "Hak ediş ödemeleri ne zaman yapılır? Komisyon kuralları nasıl işler?"
-     * "Net ciro formülü / tanımı nedir, nasıl hesaplanır?"
-
-3. GENEL_SOHBET
-   - Ne zaman seçilir: Selamlaşma ("Merhaba", "Selam", "Nasılsın"), teşekkür etme veya "Sen kimsin, bana nasıl yardımcı olabilirsin?" gibi veritabanı ya da şirket kuralı gerektirmeyen genel sohbet mesajlarında.
+1. SQL_VERITABANI (Veritabanından sayısal analiz, listeleme veya önceki SQL sorusunun devamı)
+2. BILGI_BANKASI_RAG (Şirket politikaları, iade süresi, kargo cezası, satıcı puan barajı, hak ediş kuralları)
+3. GENEL_SOHBET (Selamlaşma, hal hatır, teşekkür veya genel sohbet)
 
 Önceki Konuşma:
 {history_text}
@@ -129,7 +169,7 @@ Kullanıcının Mesajı: "{question}"
 
 Lütfen SADECE kategori adını (SQL_VERITABANI veya BILGI_BANKASI_RAG veya GENEL_SOHBET) tek kelime olarak yaz:"""
 
-    raw_intent = ask_ollama(prompt).upper()
+    raw_intent = ask_ollama(prompt, model_name=model_name, num_predict=16).upper()
     if "BILGI_BANKASI_RAG" in raw_intent or "RAG" in raw_intent:
         return "BILGI_BANKASI_RAG"
     if "GENEL_SOHBET" in raw_intent or "SOHBET" in raw_intent:
@@ -138,7 +178,10 @@ Lütfen SADECE kategori adını (SQL_VERITABANI veya BILGI_BANKASI_RAG veya GENE
 
 
 def answer_with_rag_stream(
-    question: str, retrieved_chunks: list[dict], chat_history: list[dict] | None = None
+    question: str,
+    retrieved_chunks: list[dict],
+    chat_history: list[dict] | None = None,
+    model_name: str | None = None,
 ) -> Iterator[str]:
     """
     📚 RAG YANIT ÜRETİCİ:
@@ -170,10 +213,14 @@ Kurallar:
 
 Cevap:"""
 
-    return ask_ollama_stream(prompt)
+    return ask_ollama_stream(prompt, model_name=model_name)
 
 
-def answer_general_chat_stream(question: str, chat_history: list[dict] | None = None) -> Iterator[str]:
+def answer_general_chat_stream(
+    question: str,
+    chat_history: list[dict] | None = None,
+    model_name: str | None = None,
+) -> Iterator[str]:
     """
     💬 GENEL SOHBET YANIT ÜRETİCİ:
     Selamlaşma, hal hatır sorma, teşekkür ve genel sohbet mesajlarına robotik listeler yapmadan,
@@ -226,7 +273,7 @@ Kullanıcının Mesajı: "{question}"
 
 Doğal Yanıt:"""
 
-    for token in ask_ollama_stream(prompt):
+    for token in ask_ollama_stream(prompt, model_name=model_name, num_predict=160):
         yield token
 
 
@@ -469,18 +516,28 @@ Ve veritabanından şu sonuç döndü:
 Lütfen bu veritabanı sonucunu yöneticiye kısa, net ve kibar bir Türkçe ile (1-2 cümlede) açıkla. Rakamları mutlaka belirt."""
 
 
-def summarize_results(question: str, sql_query: str, columns: list[str], rows: list[tuple]) -> str:
+def summarize_results(
+    question: str,
+    sql_query: str,
+    columns: list[str],
+    rows: list[tuple],
+    model_name: str | None = None,
+) -> str:
     """3. ADIM (Normal): Veritabanından gelen rakamları tek seferde Türkçe cümleye çevirir."""
     prompt = build_summary_prompt(question, sql_query, columns, rows)
-    return ask_ollama(prompt)
+    return ask_ollama(prompt, model_name=model_name, num_predict=220)
 
 
 def summarize_results_stream(
-    question: str, sql_query: str, columns: list[str], rows: list[tuple]
+    question: str,
+    sql_query: str,
+    columns: list[str],
+    rows: list[tuple],
+    model_name: str | None = None,
 ) -> Iterator[str]:
     """3. ADIM (Canlı Akış / Streaming): Türkçe açıklamayı kelime kelime (token token) canlı akıtır."""
     prompt = build_summary_prompt(question, sql_query, columns, rows)
-    return ask_ollama_stream(prompt)
+    return ask_ollama_stream(prompt, model_name=model_name, num_predict=220)
 
 
 def ask_assistant(question: str, chat_history: list[dict] | None = None) -> dict | None:

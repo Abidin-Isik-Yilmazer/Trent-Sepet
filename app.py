@@ -1,5 +1,6 @@
 import importlib
 import sqlite3
+import time
 import pandas as pd
 import streamlit as st
 import database
@@ -23,6 +24,7 @@ from knowledge_base import (
     retrieve_relevant_chunks,
 )
 from main import (
+    AVAILABLE_MODELS,
     MODEL_NAME,
     answer_general_chat_stream,
     answer_with_rag_stream,
@@ -127,8 +129,8 @@ olcek_etiketi = "5.000 Siparişlik Büyük Pazaryeri Verisi" if siparis_sayisi >
 
 st.title("🛒 TrentSepet E-Ticaret ve Pazaryeri Analitik Asistanı")
 st.caption(
-    f"🔀 Yönlendirici Ajan • 📚 Bilgi Bankası (RAG) • 🎯 Dinamik Few-Shot SQL • 📊 LLM Benchmark • "
-    f"Model: `{MODEL_NAME}`"
+    "⚡ Hızlı Hibrit Router • 📚 Bilgi Bankası (RAG) • 🎯 Dinamik Few-Shot SQL • 📊 LLM Benchmark • "
+    "🎛️ Sol menüden `7b` / `3b` canlı geçiş"
 )
 
 col1, col2, col3, col4, col5, col6 = st.columns(6)
@@ -151,6 +153,19 @@ st.divider()
 
 # --- SOL MENÜ (SIDEBAR) ---
 with st.sidebar:
+    st.header("🤖 Yapay Zeka Modeli")
+    aktif_model = st.selectbox(
+        "Canlı Model Seçimi (Ollama):",
+        AVAILABLE_MODELS,
+        index=0,  # Varsayılan: qwen2.5-coder:7b
+        help="7b = Yüksek doğruluk (daha yavaş) | 3b = 2-3 kat daha hızlı (Few-Shot destekli)",
+    )
+    if aktif_model == "qwen2.5-coder:3b":
+        st.caption("⚡ **Hızlı Mod aktif** (Few-Shot + İş Sözlüğü ile yüksek hız)")
+    else:
+        st.caption("🧠 **Güçlü Mod aktif** (Karmaşık SQL sorguları için en yüksek doğruluk)")
+
+    st.divider()
     st.header("📈 Veri Seti Ölçeği")
     st.caption(f"Aktif Veri: **{siparis_sayisi:,} Sipariş**")
     col_btn1, col_btn2 = st.columns(2)
@@ -348,7 +363,10 @@ with tab_chat:
     for idx, msg in enumerate(st.session_state.messages):
         with st.chat_message(msg["role"]):
             if "intent" in msg and msg["intent"] in INTENT_BADGES:
-                st.caption(INTENT_BADGES[msg["intent"]])
+                meta_text = INTENT_BADGES[msg["intent"]]
+                if "elapsed_sec" in msg and "model_used" in msg:
+                    meta_text += f" • 🤖 `{msg['model_used']}` • ⏱️ `{msg['elapsed_sec']} sn`"
+                st.caption(meta_text)
             if "rag_chunks" in msg and msg["rag_chunks"]:
                 with st.expander(f"📚 RAG İle Bulunan Kaynak Dokümanlar ({len(msg['rag_chunks'])} Doküman)"):
                     for c in msg["rag_chunks"]:
@@ -390,9 +408,12 @@ if aktif_soru:
             st.markdown(aktif_soru)
 
         with st.chat_message("assistant"):
+            baslangic_zamani = time.perf_counter()
             try:
-                with st.spinner("🔀 Yönlendirici Ajan (Router) sorunun niyetini analiz ediyor..."):
-                    intent = classify_intent(aktif_soru, chat_history=onceki_gecmis)
+                with st.spinner("⚡ Hızlı Hibrit Router sorunun niyetini analiz ediyor..."):
+                    intent = classify_intent(
+                        aktif_soru, chat_history=onceki_gecmis, model_name=aktif_model
+                    )
             except Exception as e:
                 uyari = (
                     "⚠️ **Ollama yapay zeka motoruna bağlanılamadı!**\n\n"
@@ -403,7 +424,8 @@ if aktif_soru:
                 st.session_state.messages.append({"role": "assistant", "content": uyari})
                 st.stop()
 
-            st.caption(INTENT_BADGES.get(intent, ""))
+            meta_placeholder = st.empty()
+            meta_placeholder.caption(f"{INTENT_BADGES.get(intent, '')} • 🤖 `{aktif_model}`")
 
             # --- ROTA 1: ŞİRKET BİLGİ BANKASI (RAG) ---
             if intent == "BILGI_BANKASI_RAG":
@@ -416,7 +438,16 @@ if aktif_soru:
                         st.text(c["content"])
 
                 yorum = st.write_stream(
-                    answer_with_rag_stream(aktif_soru, retrieved_chunks, chat_history=onceki_gecmis)
+                    answer_with_rag_stream(
+                        aktif_soru,
+                        retrieved_chunks,
+                        chat_history=onceki_gecmis,
+                        model_name=aktif_model,
+                    )
+                )
+                gecen_sure = round(time.perf_counter() - baslangic_zamani, 2)
+                meta_placeholder.caption(
+                    f"{INTENT_BADGES.get(intent, '')} • 🤖 `{aktif_model}` • ⏱️ `{gecen_sure} sn`"
                 )
                 st.session_state.messages.append(
                     {
@@ -424,19 +455,29 @@ if aktif_soru:
                         "intent": intent,
                         "rag_chunks": retrieved_chunks,
                         "content": str(yorum),
+                        "model_used": aktif_model,
+                        "elapsed_sec": gecen_sure,
                     }
                 )
 
             # --- ROTA 2: GENEL SOHBET ---
             elif intent == "GENEL_SOHBET":
                 yorum = st.write_stream(
-                    answer_general_chat_stream(aktif_soru, chat_history=onceki_gecmis)
+                    answer_general_chat_stream(
+                        aktif_soru, chat_history=onceki_gecmis, model_name=aktif_model
+                    )
+                )
+                gecen_sure = round(time.perf_counter() - baslangic_zamani, 2)
+                meta_placeholder.caption(
+                    f"{INTENT_BADGES.get(intent, '')} • 🤖 `{aktif_model}` • ⏱️ `{gecen_sure} sn`"
                 )
                 st.session_state.messages.append(
                     {
                         "role": "assistant",
                         "intent": intent,
                         "content": str(yorum),
+                        "model_used": aktif_model,
+                        "elapsed_sec": gecen_sure,
                     }
                 )
 
@@ -453,17 +494,24 @@ if aktif_soru:
                         st.code(ex["sql"], language="sql")
 
                 try:
-                    with st.spinner("1/3 • Few-Shot örnekleri, hafıza ve şema incelenerek SQL üretiliyor (Ollama)..."):
+                    with st.spinner(
+                        f"1/3 • Few-Shot örnekleri ve şema incelenerek SQL üretiliyor (`{aktif_model}`)..."
+                    ):
                         initial_sql = question_to_sql(
                             aktif_soru,
                             schema,
                             chat_history=onceki_gecmis,
                             few_shot_examples=secilen_few_shot,
+                            model_name=aktif_model,
                         )
 
                     with st.spinner("2/3 • Güvenlik kontrolü yapılıyor ve sorgu çalıştırılıyor..."):
                         sql_query, columns, rows, attempts_log = execute_with_self_correction(
-                            aktif_soru, schema, initial_sql=initial_sql, chat_history=onceki_gecmis
+                            aktif_soru,
+                            schema,
+                            initial_sql=initial_sql,
+                            chat_history=onceki_gecmis,
+                            model_name=aktif_model,
                         )
                         df = pd.DataFrame(rows, columns=columns)
 
@@ -486,7 +534,17 @@ if aktif_soru:
 
                     ozet_satirlari = rows[:25]
                     yorum = st.write_stream(
-                        summarize_results_stream(aktif_soru, sql_query, columns, ozet_satirlari)
+                        summarize_results_stream(
+                            aktif_soru,
+                            sql_query,
+                            columns,
+                            ozet_satirlari,
+                            model_name=aktif_model,
+                        )
+                    )
+                    gecen_sure = round(time.perf_counter() - baslangic_zamani, 2)
+                    meta_placeholder.caption(
+                        f"{INTENT_BADGES.get(intent, '')} • 🤖 `{aktif_model}` • ⏱️ `{gecen_sure} sn`"
                     )
 
                     st.session_state.messages.append(
@@ -498,6 +556,8 @@ if aktif_soru:
                             "df": df,
                             "attempts_log": attempts_log,
                             "few_shot": secilen_few_shot,
+                            "model_used": aktif_model,
+                            "elapsed_sec": gecen_sure,
                         }
                     )
                 except PermissionError as pe:
@@ -511,6 +571,7 @@ if aktif_soru:
                             "intent": intent,
                             "content": guvenlik_mesaji,
                             "sql": initial_sql,
+                            "model_used": aktif_model,
                         }
                     )
                 except Exception as e:
@@ -524,5 +585,6 @@ if aktif_soru:
                             "intent": intent,
                             "content": hata_mesaji,
                             "sql": initial_sql,
+                            "model_used": aktif_model,
                         }
                     )
