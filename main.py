@@ -344,7 +344,10 @@ def format_chat_history(chat_history: list[dict] | None, max_turns: int = 3) -> 
     # İlk otomatik karşılama mesajını filtrele ki model o şablonu taklit etmesin
     filtered_history = [
         m for m in chat_history
-        if not (m.get("role") == "assistant" and "Çok Araçlı (Multi-Tool) Yapay Zeka Ajanı" in m.get("content", ""))
+        if not (
+            m.get("role") == "assistant"
+            and (m.get("welcome") or "Çok Araçlı (Multi-Tool) Yapay Zeka Ajanı" in m.get("content", ""))
+        )
     ]
 
     turns = []
