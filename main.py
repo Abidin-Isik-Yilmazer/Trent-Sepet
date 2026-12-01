@@ -155,6 +155,7 @@ def classify_intent(
         "hak ediş", "hakediş", "hakedis", "ne zaman yapılır", "komisyon oranları",
         "komisyon oranlari", "maliyet paylaşım", "nasıl hesaplanır", "nasil hesaplanir",
         "formülü", "formulu", "tanımı nedir", "istisna", "yaptırım", "askıya",
+        "parasını geri", "geri alabilir", "geri gönder", "ambalaj",
     )
     if any(k in q_lower for k in rag_kaliplari):
         return "BILGI_BANKASI_RAG"

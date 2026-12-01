@@ -8,7 +8,8 @@ __pycache__/
 # PyCharm / IDE ayarları
 .idea/
 
-# Veritabanı ve ortam değişkenleri
+# Veritabanı, vektör önbelleği ve ortam değişkenleri
 *.db
 *.sqlite3
+vector_cache.json
 .env

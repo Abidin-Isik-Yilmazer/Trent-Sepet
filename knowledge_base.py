@@ -1,4 +1,15 @@
+import json
+import math
 import re
+import urllib.request
+from pathlib import Path
+
+OLLAMA_EMBED_URL = "http://localhost:11434/api/embed"
+EMBED_MODEL = "paraphrase-multilingual"
+VECTOR_CACHE_PATH = Path(__file__).parent / "vector_cache.json"
+
+# RAM içi vektör önbelleği (disk okumasını da hızlandırmak için)
+_MEMORY_VECTOR_CACHE: dict[str, list[float]] | None = None
 
 # TrentSepet Şirket Bilgi Bankası Doküman Parçaları (RAG Chunks)
 KNOWLEDGE_BASE_CHUNKS = [
@@ -251,12 +262,99 @@ def tokenize_turkish(text: str) -> set[str]:
     return {w for w in words if len(w) >= 2}
 
 
-def retrieve_relevant_chunks(query: str, top_k: int = 3) -> list[dict]:
+def get_embeddings_batch(texts: list[str]) -> list[list[float]]:
     """
-    📚 RAG (Retrieval-Augmented Generation) Arama Fonksiyonu:
-    Kullanıcının sorusunu Şirket Bilgi Bankası dokümanlarıyla karşılaştırır,
-    kelime ve kök benzerliği en yüksek olan `top_k` doküman parçasını (chunk) döndürür.
+    🧬 TOPLU EMBEDDING (BATCH EMBEDDING):
+    Birden fazla metni tek bir HTTP isteğiyle Ollama `paraphrase-multilingual` modeline
+    gönderip hepsinin anlam vektörlerini tek seferde ve çok daha hızlı alır.
     """
+    payload = {
+        "model": EMBED_MODEL,
+        "input": texts,
+        "truncate": True,
+        "keep_alive": "30m",
+    }
+    data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        OLLAMA_EMBED_URL,
+        data=data,
+        headers={"Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(req, timeout=60) as response:
+        result = json.loads(response.read().decode("utf-8"))
+        embeddings = result.get("embeddings")
+        if embeddings and isinstance(embeddings, list) and len(embeddings) == len(texts):
+            return embeddings
+        if "embedding" in result and len(texts) == 1:
+            return [result["embedding"]]
+        raise ValueError("Ollama embed API geçerli vektör listesi döndürmedi.")
+
+
+def get_embedding(text: str) -> list[float]:
+    """Tek bir Türkçe metnin anlam vektörünü döndürür."""
+    return get_embeddings_batch([text])[0]
+
+
+def cosine_similarity(vec_a: list[float], vec_b: list[float]) -> float:
+    """
+    📐 KOSİNÜS BENZERLİĞİ (COSINE SIMILARITY):
+    İki anlam vektörü arasındaki kosinüs benzerliğini hesaplar (0.0 ile 1.0 arası).
+    1.0 = Anlamca birebir aynı, 0.0 = Hiç alakası yok.
+    """
+    dot = sum(a * b for a, b in zip(vec_a, vec_b))
+    norm_a = math.sqrt(sum(a * a for a in vec_a))
+    norm_b = math.sqrt(sum(b * b for b in vec_b))
+    if norm_a == 0.0 or norm_b == 0.0:
+        return 0.0
+    return max(0.0, min(1.0, dot / (norm_a * norm_b)))
+
+
+def _load_vector_cache() -> dict[str, list[float]]:
+    """Diskteki `vector_cache.json` önbelleğini okur."""
+    global _MEMORY_VECTOR_CACHE
+    if _MEMORY_VECTOR_CACHE is not None:
+        return _MEMORY_VECTOR_CACHE
+
+    if VECTOR_CACHE_PATH.exists():
+        try:
+            data = json.loads(VECTOR_CACHE_PATH.read_text(encoding="utf-8"))
+            if data.get("model") == EMBED_MODEL and isinstance(data.get("vectors"), dict):
+                _MEMORY_VECTOR_CACHE = data["vectors"]
+                return _MEMORY_VECTOR_CACHE
+        except Exception:
+            pass
+
+    _MEMORY_VECTOR_CACHE = {}
+    return _MEMORY_VECTOR_CACHE
+
+
+def _save_vector_cache(cache: dict[str, list[float]]) -> None:
+    """Hesaplanan vektörleri diske (`vector_cache.json`) kaydeder."""
+    payload = {
+        "model": EMBED_MODEL,
+        "vectors": cache,
+    }
+    VECTOR_CACHE_PATH.write_text(json.dumps(payload), encoding="utf-8")
+
+
+def ensure_cached_embeddings(items: list[tuple[str, str]]) -> dict[str, list[float]]:
+    """
+    Eksik vektörleri tek bir toplu (batch) istekte hesaplayıp `vector_cache.json` önbelleğine kaydeder.
+    """
+    cache = _load_vector_cache()
+    missing = [(key, text) for key, text in items if key not in cache]
+    if missing:
+        keys = [k for k, _ in missing]
+        texts = [t for _, t in missing]
+        vectors = get_embeddings_batch(texts)
+        for k, v in zip(keys, vectors):
+            cache[k] = v
+        _save_vector_cache(cache)
+    return cache
+
+
+def _keyword_retrieve_chunks(query: str, top_k: int = 3) -> list[dict]:
+    """Yedek (Fallback) Kelime Eşleşmesi araması (Ollama kapalıysa devreye girer)."""
     query_tokens = tokenize_turkish(query)
     scored_chunks = []
 
@@ -276,22 +374,57 @@ def retrieve_relevant_chunks(query: str, top_k: int = 3) -> list[dict]:
 
         score += len(query_tokens.intersection(title_tokens)) * 2.5
         score += len(query_tokens.intersection(content_tokens)) * 1.0
-
         scored_chunks.append((score, chunk))
 
     scored_chunks.sort(key=lambda x: x[0], reverse=True)
-    best = [chunk for score, chunk in scored_chunks if score > 0][:top_k]
+    best = [
+        {**chunk, "similarity_score": None, "search_method": "🔤 Kelime Eşleşmesi (Yedek)"}
+        for score, chunk in scored_chunks
+        if score > 0
+    ][:top_k]
     if not best:
-        best = [chunk for _, chunk in scored_chunks[:2]]
+        best = [
+            {**chunk, "similarity_score": None, "search_method": "🔤 Kelime Eşleşmesi (Yedek)"}
+            for _, chunk in scored_chunks[:2]
+        ]
     return best
 
 
-def retrieve_few_shot_examples(query: str, top_k: int = 2) -> list[dict]:
+def retrieve_relevant_chunks(query: str, top_k: int = 3) -> list[dict]:
     """
-    🎯 DİNAMİK FEW-SHOT SQL SEÇİCİ (DYNAMIC FEW-SHOT SELECTOR):
-    Kullanıcının Türkçe sorusunu 10 Altın Standart SQL Örneği (`SQL_FEW_SHOT_EXAMPLES`) ile
-    karşılaştırır ve en çok benzeyen `top_k` (2) örneği seçip döndürür.
+    🧬 GERÇEK VEKTÖR RAG ARAMA (EMBEDDINGS + COSINE SIMILARITY):
+    Kullanıcının sorusunu ve 6 şirket dokümanını sayısal anlam vektörlerine çevirip
+    Kosinüs Benzerliği en yüksek olan `top_k` dokümanı (% skorla birlikte) döndürür.
     """
+    try:
+        doc_items = [
+            (f"doc:{chunk['id']}", f"{chunk['title']}\n{chunk['content']}")
+            for chunk in KNOWLEDGE_BASE_CHUNKS
+        ]
+        cache = ensure_cached_embeddings(doc_items)
+        query_vec = get_embedding(query)
+
+        scored_chunks = []
+        for chunk in KNOWLEDGE_BASE_CHUNKS:
+            doc_vec = cache[f"doc:{chunk['id']}"]
+            sim = cosine_similarity(query_vec, doc_vec)
+            scored_chunks.append((sim, chunk))
+
+        scored_chunks.sort(key=lambda x: x[0], reverse=True)
+        return [
+            {
+                **chunk,
+                "similarity_score": round(sim * 100, 1),
+                "search_method": f"🧬 Vektör Arama ({EMBED_MODEL})",
+            }
+            for sim, chunk in scored_chunks[:top_k]
+        ]
+    except Exception:
+        return _keyword_retrieve_chunks(query, top_k=top_k)
+
+
+def _keyword_retrieve_few_shot(query: str, top_k: int = 2) -> list[dict]:
+    """Yedek (Fallback) Kelime Eşleşmesi ile Few-Shot seçimi."""
     query_lower = query.lower()
     query_tokens = tokenize_turkish(query)
     scored_examples = []
@@ -312,11 +445,50 @@ def retrieve_few_shot_examples(query: str, top_k: int = 2) -> list[dict]:
 
         score += len(query_tokens.intersection(topic_tokens)) * 2.5
         score += len(query_tokens.intersection(question_tokens)) * 1.5
-
         scored_examples.append((score, ex))
 
     scored_examples.sort(key=lambda x: x[0], reverse=True)
-    best = [ex for score, ex in scored_examples if score > 0][:top_k]
+    best = [
+        {**ex, "similarity_score": None, "search_method": "🔤 Kelime Eşleşmesi (Yedek)"}
+        for score, ex in scored_examples
+        if score > 0
+    ][:top_k]
     if not best:
-        best = [ex for _, ex in scored_examples[:top_k]]
+        best = [
+            {**ex, "similarity_score": None, "search_method": "🔤 Kelime Eşleşmesi (Yedek)"}
+            for _, ex in scored_examples[:top_k]
+        ]
     return best
+
+
+def retrieve_few_shot_examples(query: str, top_k: int = 2) -> list[dict]:
+    """
+    🎯 VEKTÖR TABANLI DİNAMİK FEW-SHOT SQL SEÇİCİ:
+    Kullanıcının sorusunu 10 Altın Standart SQL Örneğinin anlam vektörleriyle karşılaştırır
+    ve Kosinüs Benzerliği en yüksek `top_k` (2) örneği döndürür.
+    """
+    try:
+        fs_items = [
+            (f"fs:{ex['id']}", f"{ex['topic']}: {ex['question']}")
+            for ex in SQL_FEW_SHOT_EXAMPLES
+        ]
+        cache = ensure_cached_embeddings(fs_items)
+        query_vec = get_embedding(query)
+
+        scored_examples = []
+        for ex in SQL_FEW_SHOT_EXAMPLES:
+            ex_vec = cache[f"fs:{ex['id']}"]
+            sim = cosine_similarity(query_vec, ex_vec)
+            scored_examples.append((sim, ex))
+
+        scored_examples.sort(key=lambda x: x[0], reverse=True)
+        return [
+            {
+                **ex,
+                "similarity_score": round(sim * 100, 1),
+                "search_method": f"🧬 Vektör Arama ({EMBED_MODEL})",
+            }
+            for sim, ex in scored_examples[:top_k]
+        ]
+    except Exception:
+        return _keyword_retrieve_few_shot(query, top_k=top_k)

@@ -208,9 +208,10 @@ with st.sidebar:
             secilen_ornek_soru = soru.replace("1️⃣ ", "").replace("2️⃣ (Takip Sorusu) ", "")
 
     st.divider()
-    st.header("📚 3. Şirket Bilgi Bankası (RAG)")
-    st.caption("SQL'de olmayan resmi şirket politika ve kurallarını sorun:")
+    st.header("📚 3. Şirket Bilgi Bankası (Vektör RAG)")
+    st.caption("🧬 Embeddings + Cosine Similarity ile anlamsal arama:")
     rag_sorulari = [
+        "🧬 (Anlamsal Test) Müşteri parfümün ambalajını açıp beğenmedi, parasını geri alabilir mi?",
         "İade süresi kaç gündür ve hangi ürünlerde iade kabul edilmez?",
         "Kargo firmalarına uygulanan gecikme cezası (SLA) kuralları nedir?",
         "Satıcı puanı 8.0 veya 7.0 altına düşerse ne olur? Yıldız satıcı şartı nedir?",
@@ -218,7 +219,7 @@ with st.sidebar:
     ]
     for r_soru in rag_sorulari:
         if st.button(r_soru, use_container_width=True):
-            secilen_ornek_soru = r_soru
+            secilen_ornek_soru = r_soru.replace("🧬 (Anlamsal Test) ", "")
 
     st.divider()
     st.header("🛡️ 3. Güvenlik Testi")
@@ -384,14 +385,24 @@ with tab_chat:
             if "rag_chunks" in msg and msg["rag_chunks"]:
                 with st.expander(f"📚 RAG İle Bulunan Kaynak Dokümanlar ({len(msg['rag_chunks'])} Doküman)"):
                     for c in msg["rag_chunks"]:
-                        st.markdown(f"**📄 {c['id']} - {c['title']}**")
+                        skor_etiketi = (
+                            f" • `🧬 Vektör Benzerliği: %{c['similarity_score']}`"
+                            if c.get("similarity_score") is not None
+                            else ""
+                        )
+                        st.markdown(f"**📄 {c['id']} - {c['title']}**{skor_etiketi}")
                         st.text(c["content"])
             if "few_shot" in msg and msg["few_shot"]:
                 with st.expander(
                     f"🎯 LLM'e Kopya Verilen Benzer Altın SQL Örnekleri ({len(msg['few_shot'])} Few-Shot)"
                 ):
                     for ex in msg["few_shot"]:
-                        st.markdown(f"**{ex['id']} - {ex['topic']}** (*\"{ex['question']}\"*):")
+                        skor_etiketi = (
+                            f" • `🧬 Vektör Benzerliği: %{ex['similarity_score']}`"
+                            if ex.get("similarity_score") is not None
+                            else ""
+                        )
+                        st.markdown(f"**{ex['id']} - {ex['topic']}**{skor_etiketi} (*\"{ex['question']}\"*):")
                         st.code(ex["sql"], language="sql")
             if "attempts_log" in msg and msg["attempts_log"]:
                 with st.expander(f"🔄 Asistan {len(msg['attempts_log'])} SQL hatasını kendi kendine düzeltti"):
@@ -450,7 +461,12 @@ if aktif_soru:
                     expanded=True,
                 ):
                     for c in retrieved_chunks:
-                        st.markdown(f"**📄 {c['id']} - {c['title']}**")
+                        skor_etiketi = (
+                            f" • `🧬 Vektör Benzerliği: %{c['similarity_score']}`"
+                            if c.get("similarity_score") is not None
+                            else ""
+                        )
+                        st.markdown(f"**📄 {c['id']} - {c['title']}**{skor_etiketi}")
                         st.text(c["content"])
 
                 # Adım 2: Okunan kurallardaki eşik değerleriyle SQL üret & çalıştır
@@ -544,7 +560,12 @@ if aktif_soru:
                     f"📚 RAG İle Bulunan Kaynak Dokümanlar ({len(retrieved_chunks)} Doküman)", expanded=True
                 ):
                     for c in retrieved_chunks:
-                        st.markdown(f"**📄 {c['id']} - {c['title']}**")
+                        skor_etiketi = (
+                            f" • `🧬 Vektör Benzerliği: %{c['similarity_score']}`"
+                            if c.get("similarity_score") is not None
+                            else ""
+                        )
+                        st.markdown(f"**📄 {c['id']} - {c['title']}**{skor_etiketi}")
                         st.text(c["content"])
 
                 yorum = st.write_stream(
@@ -600,7 +621,12 @@ if aktif_soru:
                     expanded=False,
                 ):
                     for ex in secilen_few_shot:
-                        st.markdown(f"**{ex['id']} - {ex['topic']}** (*\"{ex['question']}\"*):")
+                        skor_etiketi = (
+                            f" • `🧬 Vektör Benzerliği: %{ex['similarity_score']}`"
+                            if ex.get("similarity_score") is not None
+                            else ""
+                        )
+                        st.markdown(f"**{ex['id']} - {ex['topic']}**{skor_etiketi} (*\"{ex['question']}\"*):")
                         st.code(ex["sql"], language="sql")
 
                 try:
