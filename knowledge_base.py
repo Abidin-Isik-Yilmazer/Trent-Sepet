@@ -1,3 +1,4 @@
+import hashlib
 import json
 import math
 import re
@@ -337,125 +338,144 @@ def _save_vector_cache(cache: dict[str, list[float]]) -> None:
     VECTOR_CACHE_PATH.write_text(json.dumps(payload), encoding="utf-8")
 
 
+def _content_hash(text: str) -> str:
+    """Metnin içeriğine göre kısa hash üretir; metin değişirse önbellek otomatik yenilenir."""
+    return hashlib.md5(text.encode("utf-8")).hexdigest()[:10]
+
+
 def ensure_cached_embeddings(items: list[tuple[str, str]]) -> dict[str, list[float]]:
     """
-    Eksik vektörleri tek bir toplu (batch) istekte hesaplayıp `vector_cache.json` önbelleğine kaydeder.
+    Eksik veya içeriği değişmiş vektörleri tek bir toplu (batch) istekte hesaplayıp
+    `vector_cache.json` önbelleğine kaydeder.
     """
     cache = _load_vector_cache()
-    missing = [(key, text) for key, text in items if key not in cache]
+    keyed_items = [(f"{key}:{_content_hash(text)}", key, text) for key, text in items]
+    missing = [(hkey, text) for hkey, _, text in keyed_items if hkey not in cache]
     if missing:
-        keys = [k for k, _ in missing]
+        hkeys = [hk for hk, _ in missing]
         texts = [t for _, t in missing]
         vectors = get_embeddings_batch(texts)
-        for k, v in zip(keys, vectors):
-            cache[k] = v
+        for hk, v in zip(hkeys, vectors):
+            cache[hk] = v
         _save_vector_cache(cache)
-    return cache
+
+    return {orig_key: cache[hkey] for hkey, orig_key, _ in keyed_items}
+
+
+def _lexical_similarity(query: str, keywords: list[str], title: str, body: str) -> float:
+    """
+    🔤 KELİME / KOD EŞLEŞME SKORU (0.0 - 1.0):
+    Özellikle 'HOSGELDIN100', 'DOC-04', 'SLA' gibi özel kod ve kesin terim aramalarını güçlendirir.
+    """
+    q_lower = query.lower()
+    query_tokens = tokenize_turkish(query)
+    if not query_tokens:
+        return 0.0
+
+    raw_score = 0.0
+    title_tokens = tokenize_turkish(title)
+    body_tokens = tokenize_turkish(body)
+
+    for kw in keywords:
+        kw_lower = kw.lower()
+        if kw_lower in q_lower:
+            raw_score += 3.0
+        else:
+            for qt in query_tokens:
+                if len(qt) >= 4 and (qt.startswith(kw_lower[:4]) or kw_lower.startswith(qt[:4])):
+                    raw_score += 1.2
+
+    raw_score += len(query_tokens.intersection(title_tokens)) * 2.0
+    raw_score += len(query_tokens.intersection(body_tokens)) * 0.8
+
+    # Doygunluk eğrisi ile 0.0 - 1.0 aralığına normalize et
+    return min(1.0, raw_score / (raw_score + 6.0)) if raw_score > 0 else 0.0
 
 
 def _keyword_retrieve_chunks(query: str, top_k: int = 3) -> list[dict]:
     """Yedek (Fallback) Kelime Eşleşmesi araması (Ollama kapalıysa devreye girer)."""
-    query_tokens = tokenize_turkish(query)
     scored_chunks = []
-
     for chunk in KNOWLEDGE_BASE_CHUNKS:
-        score = 0.0
-        title_tokens = tokenize_turkish(chunk["title"])
-        content_tokens = tokenize_turkish(chunk["content"])
-
-        for kw in chunk["keywords"]:
-            kw_lower = kw.lower()
-            if kw_lower in query.lower():
-                score += 4.0
-            else:
-                for qt in query_tokens:
-                    if len(qt) >= 4 and (qt.startswith(kw_lower[:4]) or kw_lower.startswith(qt[:4])):
-                        score += 2.0
-
-        score += len(query_tokens.intersection(title_tokens)) * 2.5
-        score += len(query_tokens.intersection(content_tokens)) * 1.0
-        scored_chunks.append((score, chunk))
+        lex = _lexical_similarity(query, chunk["keywords"], chunk["title"], chunk["content"])
+        scored_chunks.append((lex, chunk))
 
     scored_chunks.sort(key=lambda x: x[0], reverse=True)
     best = [
-        {**chunk, "similarity_score": None, "search_method": "🔤 Kelime Eşleşmesi (Yedek)"}
+        {**chunk, "similarity_score": round(score * 100, 1), "search_method": "Kelime eşleşmesi (yedek)"}
         for score, chunk in scored_chunks
         if score > 0
     ][:top_k]
     if not best:
         best = [
-            {**chunk, "similarity_score": None, "search_method": "🔤 Kelime Eşleşmesi (Yedek)"}
-            for _, chunk in scored_chunks[:2]
+            {**chunk, "similarity_score": 0.0, "search_method": "Kelime eşleşmesi (yedek)"}
+            for _, chunk in scored_chunks[:1]
         ]
     return best
 
 
-def retrieve_relevant_chunks(query: str, top_k: int = 3) -> list[dict]:
+def retrieve_relevant_chunks(
+    query: str,
+    top_k: int = 2,
+    min_score: float = 0.35,
+    max_gap_from_top: float = 0.10,
+) -> list[dict]:
     """
-    🧬 GERÇEK VEKTÖR RAG ARAMA (EMBEDDINGS + COSINE SIMILARITY):
-    Kullanıcının sorusunu ve 6 şirket dokümanını sayısal anlam vektörlerine çevirip
-    Kosinüs Benzerliği en yüksek olan `top_k` dokümanı (% skorla birlikte) döndürür.
+    🧬 HİBRİT RAG ARAMA (%75 Vektör Kosinüs Benzerliği + %25 Kelime/Kod Eşleşmesi):
+    - 1. sıradaki en alakalı dokümanı her zaman döndürür.
+    - 2. ve sonraki dokümanları yalnızca `min_score` eşiğini geçiyorsa ve 1. dokümana yakınsa
+      (`max_gap_from_top`) ekler; böylece alakasız dokümanların LLM'i kirletmesini engeller.
     """
     try:
         doc_items = [
             (f"doc:{chunk['id']}", f"{chunk['title']}\n{chunk['content']}")
             for chunk in KNOWLEDGE_BASE_CHUNKS
         ]
-        cache = ensure_cached_embeddings(doc_items)
+        vectors = ensure_cached_embeddings(doc_items)
         query_vec = get_embedding(query)
 
         scored_chunks = []
         for chunk in KNOWLEDGE_BASE_CHUNKS:
-            doc_vec = cache[f"doc:{chunk['id']}"]
-            sim = cosine_similarity(query_vec, doc_vec)
-            scored_chunks.append((sim, chunk))
+            vec_sim = cosine_similarity(query_vec, vectors[f"doc:{chunk['id']}"])
+            lex_sim = _lexical_similarity(query, chunk["keywords"], chunk["title"], chunk["content"])
+            hybrid_sim = (0.75 * vec_sim) + (0.25 * lex_sim)
+            scored_chunks.append((hybrid_sim, vec_sim, lex_sim, chunk))
 
         scored_chunks.sort(key=lambda x: x[0], reverse=True)
-        return [
-            {
-                **chunk,
-                "similarity_score": round(sim * 100, 1),
-                "search_method": f"🧬 Vektör Arama ({EMBED_MODEL})",
-            }
-            for sim, chunk in scored_chunks[:top_k]
-        ]
+        top_score = scored_chunks[0][0]
+
+        selected = []
+        for idx, (hybrid_sim, vec_sim, lex_sim, chunk) in enumerate(scored_chunks[:top_k]):
+            if idx == 0 or (hybrid_sim >= min_score and (top_score - hybrid_sim) <= max_gap_from_top):
+                selected.append(
+                    {
+                        **chunk,
+                        "similarity_score": round(hybrid_sim * 100, 1),
+                        "vector_score": round(vec_sim * 100, 1),
+                        "lexical_score": round(lex_sim * 100, 1),
+                        "search_method": f"Hibrit ({EMBED_MODEL})",
+                    }
+                )
+        return selected
     except Exception:
         return _keyword_retrieve_chunks(query, top_k=top_k)
 
 
 def _keyword_retrieve_few_shot(query: str, top_k: int = 2) -> list[dict]:
     """Yedek (Fallback) Kelime Eşleşmesi ile Few-Shot seçimi."""
-    query_lower = query.lower()
-    query_tokens = tokenize_turkish(query)
     scored_examples = []
-
     for ex in SQL_FEW_SHOT_EXAMPLES:
-        score = 0.0
-        topic_tokens = tokenize_turkish(ex["topic"])
-        question_tokens = tokenize_turkish(ex["question"])
-
-        for kw in ex["keywords"]:
-            kw_lower = kw.lower()
-            if kw_lower in query_lower:
-                score += 4.0
-            else:
-                for qt in query_tokens:
-                    if len(qt) >= 4 and (qt.startswith(kw_lower[:4]) or kw_lower.startswith(qt[:4])):
-                        score += 2.0
-
-        score += len(query_tokens.intersection(topic_tokens)) * 2.5
-        score += len(query_tokens.intersection(question_tokens)) * 1.5
-        scored_examples.append((score, ex))
+        lex = _lexical_similarity(query, ex["keywords"], ex["topic"], ex["question"])
+        scored_examples.append((lex, ex))
 
     scored_examples.sort(key=lambda x: x[0], reverse=True)
     best = [
-        {**ex, "similarity_score": None, "search_method": "🔤 Kelime Eşleşmesi (Yedek)"}
+        {**ex, "similarity_score": round(score * 100, 1), "search_method": "Kelime eşleşmesi (yedek)"}
         for score, ex in scored_examples
         if score > 0
     ][:top_k]
     if not best:
         best = [
-            {**ex, "similarity_score": None, "search_method": "🔤 Kelime Eşleşmesi (Yedek)"}
+            {**ex, "similarity_score": 0.0, "search_method": "Kelime eşleşmesi (yedek)"}
             for _, ex in scored_examples[:top_k]
         ]
     return best
@@ -463,32 +483,34 @@ def _keyword_retrieve_few_shot(query: str, top_k: int = 2) -> list[dict]:
 
 def retrieve_few_shot_examples(query: str, top_k: int = 2) -> list[dict]:
     """
-    🎯 VEKTÖR TABANLI DİNAMİK FEW-SHOT SQL SEÇİCİ:
-    Kullanıcının sorusunu 10 Altın Standart SQL Örneğinin anlam vektörleriyle karşılaştırır
-    ve Kosinüs Benzerliği en yüksek `top_k` (2) örneği döndürür.
+    🎯 HİBRİT DİNAMİK FEW-SHOT SQL SEÇİCİ (%75 Vektör + %25 Kelime):
+    Kullanıcının sorusuna en yakın `top_k` (2) Altın Standart SQL örneğini döndürür.
     """
     try:
         fs_items = [
             (f"fs:{ex['id']}", f"{ex['topic']}: {ex['question']}")
             for ex in SQL_FEW_SHOT_EXAMPLES
         ]
-        cache = ensure_cached_embeddings(fs_items)
+        vectors = ensure_cached_embeddings(fs_items)
         query_vec = get_embedding(query)
 
         scored_examples = []
         for ex in SQL_FEW_SHOT_EXAMPLES:
-            ex_vec = cache[f"fs:{ex['id']}"]
-            sim = cosine_similarity(query_vec, ex_vec)
-            scored_examples.append((sim, ex))
+            vec_sim = cosine_similarity(query_vec, vectors[f"fs:{ex['id']}"])
+            lex_sim = _lexical_similarity(query, ex["keywords"], ex["topic"], ex["question"])
+            hybrid_sim = (0.75 * vec_sim) + (0.25 * lex_sim)
+            scored_examples.append((hybrid_sim, vec_sim, lex_sim, ex))
 
         scored_examples.sort(key=lambda x: x[0], reverse=True)
         return [
             {
                 **ex,
-                "similarity_score": round(sim * 100, 1),
-                "search_method": f"🧬 Vektör Arama ({EMBED_MODEL})",
+                "similarity_score": round(hybrid_sim * 100, 1),
+                "vector_score": round(vec_sim * 100, 1),
+                "lexical_score": round(lex_sim * 100, 1),
+                "search_method": f"Hibrit ({EMBED_MODEL})",
             }
-            for sim, ex in scored_examples[:top_k]
+            for hybrid_sim, vec_sim, lex_sim, ex in scored_examples[:top_k]
         ]
     except Exception:
         return _keyword_retrieve_few_shot(query, top_k=top_k)

@@ -17,6 +17,14 @@ MODEL_NAME = "qwen2.5-coder:7b"
 OLLAMA_NUM_CTX = 2048
 OLLAMA_KEEP_ALIVE = "30m"
 
+# Türkçe yanıt kalitesini koruyan sistem talimatı (Rusça/Çince kelime sızmasını engeller)
+TURKISH_SYSTEM_PROMPT = (
+    "Sen yalnızca akıcı, sade ve kurallı Türkçe yazan bir e-ticaret veri asistanısın. "
+    "Cevaplarında KESİNLİKLE Rusça, Çince, Kiril harfi veya yabancı dilde kelime "
+    "(örneğin 'пункт', 'мадде' vb.) kullanma. Madde referansı verirken yalnızca Türkçe "
+    "'madde' kelimesini kullan (örneğin: DOC-01, 2. madde)."
+)
+
 # Güvenlik Kalkanı: Veritabanını değiştirebilecek veya silebilecek yasaklı SQL komutları
 FORBIDDEN_SQL_KEYWORDS = {
     "DROP",
@@ -65,19 +73,22 @@ def ask_ollama_stream(
     prompt: str,
     model_name: str | None = None,
     num_predict: int = 384,
+    system_prompt: str = TURKISH_SYSTEM_PROMPT,
 ) -> Iterator[str]:
     """
     ⚡ CANLI AKIŞ (TOKEN STREAMING):
-    Ollama'ya 'stream: True' gönderir ve model her bir kelime parçacığını (token)
-    ürettiği anda beklemeden canlı olarak (yield ile) ekrana akıtır.
+    Ollama'ya 'stream: True' ve katı Türkçe sistem talimatı gönderir; model her bir
+    kelime parçacığını (token) ürettiği anda canlı olarak (yield ile) ekrana akıtır.
     """
     payload = {
         "model": model_name or MODEL_NAME,
+        "system": system_prompt,
         "prompt": prompt,
         "stream": True,
         "keep_alive": OLLAMA_KEEP_ALIVE,
         "options": {
-            "temperature": 0.2,
+            "temperature": 0.15,
+            "repeat_penalty": 1.08,
             "num_ctx": OLLAMA_NUM_CTX,
             "num_predict": num_predict,
         },
