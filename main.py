@@ -128,7 +128,26 @@ def classify_intent(
     if len(kelimeler) <= 5 and any(k in q_lower for k in sohbet_kaliplari):
         return "GENEL_SOHBET"
 
-    # 3. Hızlı Şirket Bilgi Bankası (RAG) Yakalayıcı (0.001 sn)
+    # 3. Hızlı ÇOK ADIMLI HİBRİT AJAN (SQL + RAG) Yakalayıcı (0.001 sn)
+    # Hem şirket kuralı/yaptırım/eşik hem de veritabanından mağaza/kargo/rakam çekme isteği bir aradaysa
+    hibrit_kural_sinyalleri = (
+        "yıldız satıcı", "yildiz satici", "rozet", "yaptırım", "yaptirim", "sla",
+        "ceza", "baraj", "kural", "uyarı", "uyari", "kısıtlama", "komisyon avantaj",
+        "tazmin", "maliyet paylaşım", "politika",
+    )
+    hibrit_veri_sinyalleri = (
+        "hangileri", "kimler", "hangi mağaza", "hangi satıcı", "hangi satici",
+        "hangi kargo", "mağazalar", "magazalar", "satıcılar", "saticilar",
+        "kargo firmalarının", "kargo firmalari", "listele", "bul", "kaç tane",
+        "toplam", "ciro", "gecikme sayı", "iade sayı", "altında kalan",
+        "altinda kalan", "hak eden", "hak kazanan", "üzerinde olan",
+    )
+    if any(k in q_lower for k in hibrit_kural_sinyalleri) and any(
+        v in q_lower for v in hibrit_veri_sinyalleri
+    ):
+        return "HIBRIT_SQL_RAG"
+
+    # 4. Hızlı Şirket Bilgi Bankası (RAG) Yakalayıcı (0.001 sn)
     rag_kaliplari = (
         "politika", "kural", "kurallar", "sla", "gecikme cezası", "gecikme cezasi",
         "cayma", "kaç gündür", "kac gundur", "kaç gün içinde", "kabul edilmez",
@@ -140,7 +159,7 @@ def classify_intent(
     if any(k in q_lower for k in rag_kaliplari):
         return "BILGI_BANKASI_RAG"
 
-    # 4. Hızlı SQL Veritabanı Analizi Yakalayıcı (0.001 sn)
+    # 5. Hızlı SQL Veritabanı Analizi Yakalayıcı (0.001 sn)
     sql_kaliplari = (
         "en çok", "en cok", "en az", "en yüksek", "en yuksek", "en düşük", "en dusuk",
         "toplam", "ortalama", "kaç adet", "kac adet", "kaç tane", "kac tane",
@@ -153,23 +172,26 @@ def classify_intent(
     if any(k in q_lower for k in sql_kaliplari):
         return "SQL_VERITABANI"
 
-    # 5. Belirsiz sorularda LLM Yönlendirici (Sadece 16 token üretim sınırıyla hızlı fallback)
+    # 6. Belirsiz sorularda LLM Yönlendirici (Sadece 16 token üretim sınırıyla hızlı fallback)
     history_text = format_chat_history(chat_history, max_turns=2)
     prompt = f"""Sen TrentSepet yapay zeka sisteminin Yönlendirici Ajanısın (Router Agent).
-Görevin, kullanıcının sorusunu inceleyip aşağıdaki 3 araçtan (kategoriden) SADECE BİRİNİN adını döndürmektir:
+Görevin, kullanıcının sorusunu inceleyip aşağıdaki 4 araçtan (kategoriden) SADECE BİRİNİN adını döndürmektir:
 
-1. SQL_VERITABANI (Veritabanından sayısal analiz, listeleme veya önceki SQL sorusunun devamı)
-2. BILGI_BANKASI_RAG (Şirket politikaları, iade süresi, kargo cezası, satıcı puan barajı, hak ediş kuralları)
-3. GENEL_SOHBET (Selamlaşma, hal hatır, teşekkür veya genel sohbet)
+1. HIBRIT_SQL_RAG (Hem şirket kuralı/barajı/cezasını okuyup HEM de veritabanından o kurala uyan mağaza/kargo/siparişleri bulmak gerekiyorsa)
+2. SQL_VERITABANI (Sadece veritabanından sayısal analiz, listeleme veya önceki SQL sorusunun devamı)
+3. BILGI_BANKASI_RAG (Sadece şirket politikaları, iade süresi, kargo cezası, satıcı puan barajı, hak ediş kuralları)
+4. GENEL_SOHBET (Selamlaşma, hal hatır, teşekkür veya genel sohbet)
 
 Önceki Konuşma:
 {history_text}
 
 Kullanıcının Mesajı: "{question}"
 
-Lütfen SADECE kategori adını (SQL_VERITABANI veya BILGI_BANKASI_RAG veya GENEL_SOHBET) tek kelime olarak yaz:"""
+Lütfen SADECE kategori adını (HIBRIT_SQL_RAG veya SQL_VERITABANI veya BILGI_BANKASI_RAG veya GENEL_SOHBET) tek kelime olarak yaz:"""
 
     raw_intent = ask_ollama(prompt, model_name=model_name, num_predict=16).upper()
+    if "HIBRIT" in raw_intent:
+        return "HIBRIT_SQL_RAG"
     if "BILGI_BANKASI_RAG" in raw_intent or "RAG" in raw_intent:
         return "BILGI_BANKASI_RAG"
     if "GENEL_SOHBET" in raw_intent or "SOHBET" in raw_intent:
@@ -361,12 +383,24 @@ def question_to_sql(
     chat_history: list[dict] | None = None,
     few_shot_examples: list[dict] | None = None,
     model_name: str | None = None,
+    rag_context: list[dict] | None = None,
 ) -> str:
-    """1. ADIM: Kullanıcının Türkçe sorusunu, konuşma hafızasını ve en benzer Few-Shot altın SQL örneklerini kullanarak SQL'e çevirir."""
+    """1. ADIM: Kullanıcının Türkçe sorusunu, konuşma hafızasını, Few-Shot örneklerini ve varsa RAG şirket kurallarını kullanarak SQL'e çevirir."""
     history_text = format_chat_history(chat_history)
     if few_shot_examples is None:
         few_shot_examples = retrieve_few_shot_examples(question, top_k=2)
     few_shot_text = format_few_shot_examples(few_shot_examples)
+
+    rag_block = ""
+    if rag_context:
+        rag_lines = [f"[{c['id']} - {c['title']}]\n{c['content']}" for c in rag_context]
+        rag_block = (
+            "\n--- ŞİRKET KURALLARI BAĞLAMI (RAG) ---\n"
+            "ÖNEMLİ: Aşağıdaki şirket dokümanlarındaki sayısal eşikleri (örneğin Yıldız Satıcı >= 9.5, "
+            "uyarı < 8.0, kısıtlama < 7.0, gecikme > 0) okuyup SQL sorgusunun WHERE şartında kullan!\n"
+            + "\n\n".join(rag_lines)
+            + "\n--------------------------------------\n"
+        )
 
     prompt = f"""Sen uzman bir SQLite veri analistisin.
 Aşağıda bir e-ticaret ve pazaryeri veritabanının 9 tablosunun şemaları verilmiştir:
@@ -392,7 +426,7 @@ Tablolar Arası İlişkiler ve Önemli Kurallar:
 - "Ciro", "brüt ciro", "toplam satış tutarı" = `SELECT SUM(toplam_tutar) FROM siparisler`
 - "Net ciro" = ciro eksi SADECE onaylanmış iadeler:
   `SELECT (SELECT SUM(toplam_tutar) FROM siparisler) - (SELECT COALESCE(SUM(iade_tutari), 0) FROM iadeler WHERE iade_durumu = 'Onaylandı') AS net_ciro`
-
+{rag_block}
 --- BENZER ALTIN SQL ÖRNEKLERİ (FEW-SHOT REFERANSLARI) ---
 {few_shot_text}
 ----------------------------------------------------------
@@ -538,6 +572,49 @@ def summarize_results_stream(
     """3. ADIM (Canlı Akış / Streaming): Türkçe açıklamayı kelime kelime (token token) canlı akıtır."""
     prompt = build_summary_prompt(question, sql_query, columns, rows)
     return ask_ollama_stream(prompt, model_name=model_name, num_predict=220)
+
+
+def synthesize_hybrid_stream(
+    question: str,
+    retrieved_chunks: list[dict],
+    sql_query: str,
+    columns: list[str],
+    rows: list[tuple],
+    model_name: str | None = None,
+) -> Iterator[str]:
+    """
+    🤝 ÇOK ADIMLI HİBRİT AJAN SENTEZİ (RAG + SQL):
+    1. adımda Şirket Bilgi Bankasından (RAG) bulunan resmi kurallar ile
+    2. adımda SQLite veritabanından çekilen gerçek rakamları birleştirerek
+    yönetici için aksiyon odaklı, doküman referanslı (DOC-XX) Türkçe rapor üretir.
+    """
+    context_blocks = [f"[{c['id']} - {c['title']}]\n{c['content']}" for c in retrieved_chunks]
+    rag_text = "\n\n".join(context_blocks)
+    formatted_rows = [dict(zip(columns, row)) for row in rows[:20]]
+
+    prompt = f"""Sen TrentSepet e-ticaret şirketinin Çok Adımlı Hibrit (SQL + RAG) Yapay Zeka Ajanısın.
+Yönetici sana şu soruyu sordu: "{question}"
+
+--- ADIM 1: ŞİRKET BİLGİ BANKASI KURALLARI (RAG) ---
+{rag_text}
+----------------------------------------------------
+
+--- ADIM 2: VERİTABANINDAN ÇEKİLEN GERÇEK VERİLER (SQL) ---
+Çalıştırılan SQL:
+{sql_query}
+
+Sonuç Kayıtları:
+{json.dumps(formatted_rows, ensure_ascii=False)}
+-----------------------------------------------------------
+
+Görevin:
+1. Yukarıdaki GERÇEK VERİTABANI SONUÇLARINI (mağaza/kargo isimleri ve rakamları) ve RESMİ ŞİRKET KURALLARINI (DOC-01, DOC-02, DOC-03 vb.) birleştirerek yöneticiye net bir **Aksiyon Raporu** yaz.
+2. Her mağaza/kargo veya bulgunun hangi resmi kurala (`DOC-03`, `DOC-02` vb.) göre hangi yaptırım, ceza veya ödüle tabi olduğunu açıkça ve maddeli bir Türkçe ile belirt.
+3. Sadece yukarıdaki verilere ve dokümanlara dayan, kesinlikle dışarıdan bilgi uydurma.
+
+Yönetici Aksiyon Raporu:"""
+
+    return ask_ollama_stream(prompt, model_name=model_name, num_predict=450)
 
 
 def ask_assistant(question: str, chat_history: list[dict] | None = None) -> dict | None:

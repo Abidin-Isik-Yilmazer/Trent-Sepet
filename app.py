@@ -32,6 +32,7 @@ from main import (
     execute_with_self_correction,
     question_to_sql,
     summarize_results_stream,
+    synthesize_hybrid_stream,
 )
 
 # Sayfa yapılandırması
@@ -45,6 +46,7 @@ st.set_page_config(
 init_db()
 
 INTENT_BADGES = {
+    "HIBRIT_SQL_RAG": "🔀 **Ajan Kararı:** `🧠 Çok Adımlı Hibrit Ajan (RAG + SQL)` seçildi",
     "SQL_VERITABANI": "🔀 **Ajan Kararı:** `🗄️ SQL Veritabanı Analiz Aracı` seçildi",
     "BILGI_BANKASI_RAG": "🔀 **Ajan Kararı:** `📚 Şirket Bilgi Bankası (RAG) Aracı` seçildi",
     "GENEL_SOHBET": "🔀 **Ajan Kararı:** `💬 Genel Sohbet Yanıtı` seçildi",
@@ -181,8 +183,20 @@ with st.sidebar:
             st.rerun()
 
     st.divider()
-    st.header("🔀 1. SQL & Hafıza Soruları")
+    st.header("🧠 1. Çok Adımlı Hibrit Ajan (RAG + SQL)")
+    st.caption("Önce şirket kuralını (RAG) okuyup sonra o kurala göre SQL çalıştıran sorular:")
     secilen_ornek_soru = None
+    hibrit_sorulari = [
+        "Yıldız Satıcı rozetini hak eden mağazalar hangileri ve hangi komisyon avantajını alacaklar?",
+        "Satıcı puanı şirket barajının (8.0) altında kalan mağazalar hangileri ve bunlara hangi yaptırımlar uygulanmalı?",
+        "Kargo firmalarının geciken sipariş sayılarını bul ve şirket SLA kurallarına göre hangi cezalara tabi olduklarını açıkla",
+    ]
+    for h_soru in hibrit_sorulari:
+        if st.button(h_soru, use_container_width=True):
+            secilen_ornek_soru = h_soru
+
+    st.divider()
+    st.header("🔀 2. SQL & Hafıza Soruları")
     sql_sorulari = [
         "1️⃣ En çok ciro yapan ilk 5 satıcı mağaza hangileri?",
         "2️⃣ (Takip Sorusu) Peki sadece İstanbul'daki satıcılar için aynı listeyi getir",
@@ -194,7 +208,7 @@ with st.sidebar:
             secilen_ornek_soru = soru.replace("1️⃣ ", "").replace("2️⃣ (Takip Sorusu) ", "")
 
     st.divider()
-    st.header("📚 2. Şirket Bilgi Bankası (RAG)")
+    st.header("📚 3. Şirket Bilgi Bankası (RAG)")
     st.caption("SQL'de olmayan resmi şirket politika ve kurallarını sorun:")
     rag_sorulari = [
         "İade süresi kaç gündür ve hangi ürünlerde iade kabul edilmez?",
@@ -427,8 +441,104 @@ if aktif_soru:
             meta_placeholder = st.empty()
             meta_placeholder.caption(f"{INTENT_BADGES.get(intent, '')} • 🤖 `{aktif_model}`")
 
+            # --- ROTA 0: ÇOK ADIMLI HİBRİT AJAN (RAG + SQL REACT ZİNCİRİ) ---
+            if intent == "HIBRIT_SQL_RAG":
+                # Adım 1: Önce Şirket Kurallarını (RAG) oku
+                retrieved_chunks = retrieve_relevant_chunks(aktif_soru, top_k=2)
+                with st.expander(
+                    f"📚 Adım 1/3 • RAG İle Okunan Şirket Kuralları ({len(retrieved_chunks)} Doküman)",
+                    expanded=True,
+                ):
+                    for c in retrieved_chunks:
+                        st.markdown(f"**📄 {c['id']} - {c['title']}**")
+                        st.text(c["content"])
+
+                # Adım 2: Okunan kurallardaki eşik değerleriyle SQL üret & çalıştır
+                schema = get_db_schema()
+                secilen_few_shot = retrieve_few_shot_examples(aktif_soru, top_k=2)
+                try:
+                    with st.spinner(
+                        f"Adım 2/3 • Okunan şirket kurallarına göre SQL üretiliyor (`{aktif_model}`)..."
+                    ):
+                        initial_sql = question_to_sql(
+                            aktif_soru,
+                            schema,
+                            chat_history=onceki_gecmis,
+                            few_shot_examples=secilen_few_shot,
+                            model_name=aktif_model,
+                            rag_context=retrieved_chunks,
+                        )
+                        sql_query, columns, rows, attempts_log = execute_with_self_correction(
+                            aktif_soru,
+                            schema,
+                            initial_sql=initial_sql,
+                            chat_history=onceki_gecmis,
+                            model_name=aktif_model,
+                        )
+                        df = pd.DataFrame(rows, columns=columns)
+
+                    if attempts_log:
+                        with st.expander(
+                            f"🔄 Asistan {len(attempts_log)} SQL hatasını kendi kendine düzeltti!",
+                            expanded=True,
+                        ):
+                            for log in attempts_log:
+                                st.markdown(f"**Deneme {log['attempt']} Hatası:** `{log['error']}`")
+                                st.code(log["failed_sql"], language="sql")
+
+                    with st.expander("🗄️ Adım 2/3 • Kurala Göre Çalıştırılan SQL Sorgusunu Gör", expanded=True):
+                        st.code(sql_query, language="sql")
+
+                    st.dataframe(df, use_container_width=True, hide_index=True)
+                    render_csv_download_button(df, key_suffix=f"hybrid_{len(st.session_state.messages)}")
+
+                    if len(df.columns) >= 2 and len(df) > 1 and pd.api.types.is_numeric_dtype(df[df.columns[1]]):
+                        st.bar_chart(df.set_index(df.columns[0])[df.columns[1]])
+
+                    # Adım 3: SQL verisi + RAG kurallarını birleştirip Yönetici Aksiyon Raporu üret
+                    yorum = st.write_stream(
+                        synthesize_hybrid_stream(
+                            aktif_soru,
+                            retrieved_chunks,
+                            sql_query,
+                            columns,
+                            rows[:20],
+                            model_name=aktif_model,
+                        )
+                    )
+                    gecen_sure = round(time.perf_counter() - baslangic_zamani, 2)
+                    meta_placeholder.caption(
+                        f"{INTENT_BADGES.get(intent, '')} • 🤖 `{aktif_model}` • ⏱️ `{gecen_sure} sn`"
+                    )
+                    st.session_state.messages.append(
+                        {
+                            "role": "assistant",
+                            "intent": intent,
+                            "rag_chunks": retrieved_chunks,
+                            "sql": sql_query,
+                            "df": df,
+                            "attempts_log": attempts_log,
+                            "few_shot": secilen_few_shot,
+                            "content": str(yorum),
+                            "model_used": aktif_model,
+                            "elapsed_sec": gecen_sure,
+                        }
+                    )
+                except Exception as e:
+                    hata_mesaji = f"❌ **Hibrit Ajan SQL Hatası:** `{e}`"
+                    st.error(hata_mesaji)
+                    st.session_state.messages.append(
+                        {
+                            "role": "assistant",
+                            "intent": intent,
+                            "rag_chunks": retrieved_chunks,
+                            "content": hata_mesaji,
+                            "model_used": aktif_model,
+                        }
+                    )
+
             # --- ROTA 1: ŞİRKET BİLGİ BANKASI (RAG) ---
-            if intent == "BILGI_BANKASI_RAG":
+            elif intent == "BILGI_BANKASI_RAG":
                 retrieved_chunks = retrieve_relevant_chunks(aktif_soru, top_k=2)
                 with st.expander(
                     f"📚 RAG İle Bulunan Kaynak Dokümanlar ({len(retrieved_chunks)} Doküman)", expanded=True
