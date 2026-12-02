@@ -467,6 +467,7 @@ with tab_chat:
                             initial_sql=initial_sql,
                             chat_history=onceki_gecmis,
                             model_name=aktif_model,
+                            rag_context=retrieved_chunks,
                         )
                         df = pd.DataFrame(rows, columns=columns)
 

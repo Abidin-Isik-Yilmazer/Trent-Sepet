@@ -456,30 +456,79 @@ SQL Sorgusu:"""
     return clean_sql(raw_sql)
 
 
+def _tr_lower(text: str | None) -> str | None:
+    """SQLite LOWER() fonksiyonunu Türkçe İ/I/ı/i harfleriyle %100 uyumlu hale getirir."""
+    if text is None:
+        return None
+    return str(text).replace("İ", "i").replace("I", "ı").lower()
+
+
+def get_sample_values_hint() -> str:
+    """Boş sonuç dönen sorguları düzeltirken modele veritabanındaki gerçek kategori/kargo/iade/şehir örneklerini verir."""
+    try:
+        ro_uri = f"{DB_PATH.as_uri()}?mode=ro"
+        with sqlite3.connect(ro_uri, uri=True) as conn:
+            c = conn.cursor()
+            kategoriler = [r[0] for r in c.execute("SELECT DISTINCT kategori_adi FROM kategoriler LIMIT 12;")]
+            kargolar = [r[0] for r in c.execute("SELECT DISTINCT kargo_firmasi FROM kargolar LIMIT 10;")]
+            iadeler = [r[0] for r in c.execute("SELECT DISTINCT iade_nedeni FROM iadeler LIMIT 10;")]
+            iade_durumlari = [r[0] for r in c.execute("SELECT DISTINCT iade_durumu FROM iadeler LIMIT 5;")]
+            sehirler = [r[0] for r in c.execute("SELECT DISTINCT sehir FROM musteriler LIMIT 12;")]
+        return (
+            f"- kategoriler.kategori_adi: {kategoriler}\n"
+            f"- kargolar.kargo_firmasi: {kargolar}\n"
+            f"- iadeler.iade_nedeni: {iadeler}\n"
+            f"- iadeler.iade_durumu: {iade_durumlari}\n"
+            f"- sehir örnekleri: {sehirler}"
+        )
+    except Exception:
+        return ""
+
+
 def fix_sql_query(
     question: str,
     schema: str,
     failed_sql: str,
     error_message: str,
     model_name: str | None = None,
+    chat_history: list[dict] | None = None,
+    rag_context: list[dict] | None = None,
+    sample_values_hint: str = "",
 ) -> str:
     """
-    🔄 KENDİ KENDİNİ DÜZELTME (SELF-CORRECTION):
-    Eğer üretilen SQL sorgusu SQLite'ta hata verirse, hatayı ve şemayı modele geri gönderip düzeltmesini ister.
+    🔄 BAĞLAM KORUMALI KENDİ KENDİNİ DÜZELTME (CONTEXT-AWARE SELF-CORRECTION):
+    SQLite hatası veya beklenmedik boş sonuç (0 kayıt) durumunda; şema, konuşma hafızası,
+    RAG şirket kuralları ve gerçek değer örnekleriyle birlikte sorguyu modele düzelttirir.
     """
+    history_text = format_chat_history(chat_history)
+    rag_block = ""
+    if rag_context:
+        rag_lines = [f"[{c['id']} - {c['title']}]\n{c['content']}" for c in rag_context]
+        rag_block = "\n--- ŞİRKET KURALLARI BAĞLAMI (RAG) ---\n" + "\n\n".join(rag_lines) + "\n"
+
+    hint_block = ""
+    if sample_values_hint:
+        hint_block = f"\n--- VERİTABANINDAKİ GERÇEK DEĞER ÖRNEKLERİ ---\n{sample_values_hint}\n"
+
     prompt = f"""Sen uzman bir SQLite veri analistisin.
 Kullanıcının sorusu şuydu: "{question}"
 
 Veritabanı tablo şemaları:
 {schema}
+{rag_block}{hint_block}
+Önceki Konuşma Geçmişi:
+{history_text}
 
 Az önce yazdığın şu SQL sorgusu:
 {failed_sql}
 
-SQLite veritabanında çalıştırılırken şu hatayı verdi:
+Şu sorunla karşılaştı:
 {error_message}
 
-Lütfen tablo ve sütun isimlerini şemadan dikkatlice kontrol et ve bu hatayı düzelterek SADECE geçerli SQLite SELECT sorgusunu yaz. Açıklama yazma.
+Kurallar:
+1. Tablo ve sütun isimlerini şemadan dikkatlice kontrol et.
+2. Metin karşılaştırmalarında Türkçe büyük/küçük harf farkı için `LOWER(sutun) = LOWER('deger')` veya `LIKE` kullan.
+3. SADECE düzeltilmiş geçerli SQLite SELECT sorgusunu yaz. Açıklama yazma.
 Düzeltilmiş SQL Sorgusu:"""
 
     raw_sql = ask_ollama(prompt, model_name=model_name)
@@ -489,7 +538,7 @@ Düzeltilmiş SQL Sorgusu:"""
 def run_sql_query(sql_query: str) -> tuple[list[str], list[tuple]]:
     """
     2. ADIM: Üretilen SQL sorgusunu güvenlik kontrolünden geçirir ve
-    trentsepet.db üzerinde SALT OKUNUR (Read-Only) modda çalıştırır.
+    trentsepet.db üzerinde SALT OKUNUR (Read-Only) + Türkçe uyumlu LOWER() ile çalıştırır.
     """
     is_safe, safety_msg = validate_sql_safety(sql_query)
     if not is_safe:
@@ -497,6 +546,9 @@ def run_sql_query(sql_query: str) -> tuple[list[str], list[tuple]]:
 
     ro_uri = f"{DB_PATH.as_uri()}?mode=ro"
     with sqlite3.connect(ro_uri, uri=True) as conn:
+        # SQLite'ın dahili LOWER() fonksiyonunu Türkçe İ/I/ı/i uyumlu hale getir
+        conn.create_function("LOWER", 1, _tr_lower)
+        conn.create_function("TR_LOWER", 1, _tr_lower)
         cursor = conn.cursor()
         cursor.execute(sql_query)
         rows = cursor.fetchall()
@@ -511,21 +563,58 @@ def execute_with_self_correction(
     max_retries: int = 3,
     chat_history: list[dict] | None = None,
     model_name: str | None = None,
+    rag_context: list[dict] | None = None,
 ) -> tuple[str, list[str], list[tuple], list[dict]]:
     """
-    Soruyu SQL'e çevirip çalıştırır. Eğer SQLite hatası oluşursa max_retries (3) defaya kadar
-    hatayı yapay zekaya geri besleyerek kendi kendini düzeltmesini (Self-Correction) sağlar.
+    Soruyu SQL'e çevirip çalıştırır:
+    - SQLite hatası oluşursa max_retries (3) defaya kadar bağlamı koruyarak düzeltir.
+    - Sorgu WHERE filtresi içeriyor ve 0 kayıt (boş sonuç) döndürüyorsa, Türkçe karakter veya
+      yanlış metin değeri ihtimaline karşı 1 kez gerçek değer örnekleriyle otomatik düzeltme dener.
     """
     sql_query = (
         initial_sql
         if initial_sql is not None
-        else question_to_sql(question, schema, chat_history=chat_history, model_name=model_name)
+        else question_to_sql(
+            question,
+            schema,
+            chat_history=chat_history,
+            model_name=model_name,
+            rag_context=rag_context,
+        )
     )
     attempts_log: list[dict] = []
+    empty_retry_done = False
 
     for attempt in range(1, max_retries + 1):
         try:
             columns, rows = run_sql_query(sql_query)
+
+            # Boş sonuç koruması: WHERE içeren sorgu 0 kayıt döndürdüyse 1 kez gerçek değerlerle düzeltmeyi dene
+            if not rows and "WHERE" in sql_query.upper() and not empty_retry_done and attempt < max_retries:
+                empty_retry_done = True
+                empty_msg = (
+                    "Sorgu hata vermedi ama 0 kayıt (boş sonuç) döndürdü. "
+                    "Türkçe karakter (İ/ı/ş/ğ/ü/ö/ç) veya veritabanındaki gerçek metin değerlerini kontrol et."
+                )
+                attempts_log.append(
+                    {
+                        "attempt": attempt,
+                        "failed_sql": sql_query,
+                        "error": empty_msg,
+                    }
+                )
+                sql_query = fix_sql_query(
+                    question,
+                    schema,
+                    sql_query,
+                    empty_msg,
+                    model_name=model_name,
+                    chat_history=chat_history,
+                    rag_context=rag_context,
+                    sample_values_hint=get_sample_values_hint(),
+                )
+                continue
+
             return sql_query, columns, rows, attempts_log
         except PermissionError:
             raise
@@ -540,7 +629,13 @@ def execute_with_self_correction(
             )
             if attempt < max_retries:
                 sql_query = fix_sql_query(
-                    question, schema, sql_query, error_msg, model_name=model_name
+                    question,
+                    schema,
+                    sql_query,
+                    error_msg,
+                    model_name=model_name,
+                    chat_history=chat_history,
+                    rag_context=rag_context,
                 )
             else:
                 raise RuntimeError(
