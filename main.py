@@ -4,7 +4,7 @@ import sqlite3
 import urllib.request
 from typing import Iterator
 from database import DB_PATH, get_db_schema, init_db
-from knowledge_base import retrieve_few_shot_examples, retrieve_relevant_chunks
+from knowledge_base import retrieve_few_shot_examples, retrieve_relevant_chunks, semantic_route_intent
 
 # Bilgisayarımızda yerel çalışan Ollama sunucu adresi ve indirdiğimiz modeller
 OLLAMA_URL = "http://localhost:11434/api/generate"
@@ -118,10 +118,11 @@ def classify_intent(
     model_name: str | None = None,
 ) -> str:
     """
-    🔀 HİBRİT HIZLI YÖNLENDİRİCİ AJAN (FAST HYBRID ROUTER):
-    1. Aşama (0.001 sn): Belirgin güvenlik testi, sohbet, şirket politikası (RAG) ve SQL analiz
-       sorularını anında sınıflandırarak gereksiz LLM beklemesini (4-6 sn) ortadan kaldırır.
-    2. Aşama (Fallback): Yalnızca gerçekten arada kalan belirsiz sorularda LLM'e danışır.
+    🧭 SEMANTİK YÖNLENDİRİCİ AJAN (SEMANTIC ROUTER + LLM FALLBACK):
+    1. Aşama (Güvenlik & Kısa Sohbet): DELETE/DROP güvenlik testleri ve çok kısa selamlaşmalar anında yönlendirilir.
+    2. Aşama (Semantik Router): `paraphrase-multilingual` vektörleriyle 4 rota arasında anlamsal Kosinüs Benzerliği
+       hesaplanır; kelime ezberlemeden doğru rota milisaniyede seçilir.
+    3. Aşama (LLM Fallback): Yalnızca vektör güven skoru düşük (belirsiz) sorularda konuşma geçmişiyle LLM'e danışır.
     """
     q_lower = question.lower().strip()
 
@@ -129,62 +130,22 @@ def classify_intent(
     if any(k in q_lower for k in ("delete ", "drop ", "truncate ", "tüm kayıtları", "siparişleri sil")):
         return "SQL_VERITABANI"
 
-    # 2. Hızlı Sohbet Yakalayıcı (0.001 sn)
+    # 2. Çok kısa günlük sohbet ve selamlaşmaları anında GENEL_SOHBET'e yönlendir
     sohbet_kaliplari = (
         "merhaba", "selam", "selamlar", "nasılsın", "nasilsin", "naber", "ne haber",
         "günaydın", "gunaydin", "iyi günler", "iyi akşamlar", "teşekkür", "tesekkur",
         "sağ ol", "sag ol", "eyvallah", "kolay gelsin", "kimsin", "sen kimsin", "adın ne",
     )
     kelimeler = re.findall(r"[a-zçğıöşü0-9]+", q_lower)
-    if len(kelimeler) <= 5 and any(k in q_lower for k in sohbet_kaliplari):
+    if len(kelimeler) <= 4 and any(k in q_lower for k in sohbet_kaliplari):
         return "GENEL_SOHBET"
 
-    # 3. Hızlı ÇOK ADIMLI HİBRİT AJAN (SQL + RAG) Yakalayıcı (0.001 sn)
-    # Hem şirket kuralı/yaptırım/eşik hem de veritabanından mağaza/kargo/rakam çekme isteği bir aradaysa
-    hibrit_kural_sinyalleri = (
-        "yıldız satıcı", "yildiz satici", "rozet", "yaptırım", "yaptirim", "sla",
-        "ceza", "baraj", "kural", "uyarı", "uyari", "kısıtlama", "komisyon avantaj",
-        "tazmin", "maliyet paylaşım", "politika",
-    )
-    hibrit_veri_sinyalleri = (
-        "hangileri", "kimler", "hangi mağaza", "hangi satıcı", "hangi satici",
-        "hangi kargo", "mağazalar", "magazalar", "satıcılar", "saticilar",
-        "kargo firmalarının", "kargo firmalari", "listele", "bul", "kaç tane",
-        "toplam", "ciro", "gecikme sayı", "iade sayı", "altında kalan",
-        "altinda kalan", "hak eden", "hak kazanan", "üzerinde olan",
-    )
-    if any(k in q_lower for k in hibrit_kural_sinyalleri) and any(
-        v in q_lower for v in hibrit_veri_sinyalleri
-    ):
-        return "HIBRIT_SQL_RAG"
+    # 3. Semantik Router (Vektör Tabanlı Anlamsal Yönlendirme)
+    sem_route, _ = semantic_route_intent(question, min_confidence=0.42)
+    if sem_route is not None:
+        return sem_route
 
-    # 4. Hızlı Şirket Bilgi Bankası (RAG) Yakalayıcı (0.001 sn)
-    rag_kaliplari = (
-        "politika", "kural", "kurallar", "sla", "gecikme cezası", "gecikme cezasi",
-        "cayma", "kaç gündür", "kac gundur", "kaç gün içinde", "kabul edilmez",
-        "altına düşerse", "altina duserse", "yıldız satıcı", "yildiz satici",
-        "hak ediş", "hakediş", "hakedis", "ne zaman yapılır", "komisyon oranları",
-        "komisyon oranlari", "maliyet paylaşım", "nasıl hesaplanır", "nasil hesaplanir",
-        "formülü", "formulu", "tanımı nedir", "istisna", "yaptırım", "askıya",
-        "parasını geri", "geri alabilir", "geri gönder", "ambalaj",
-    )
-    if any(k in q_lower for k in rag_kaliplari):
-        return "BILGI_BANKASI_RAG"
-
-    # 5. Hızlı SQL Veritabanı Analizi Yakalayıcı (0.001 sn)
-    sql_kaliplari = (
-        "en çok", "en cok", "en az", "en yüksek", "en yuksek", "en düşük", "en dusuk",
-        "toplam", "ortalama", "kaç adet", "kac adet", "kaç tane", "kac tane",
-        "kaç sipariş", "kac siparis", "kaç tl", "ciro", "gelir", "harcama",
-        "ilk 3", "ilk 5", "ilk 10", "sırala", "listele", "listeyi", "dağılım", "trend",
-        "göre", "gore", "stok", "satıcı mağaza", "satici magaza", "sadece istanbul",
-        "sadece ankara", "sadece izmir", "hangi kategori", "hangi satıcı", "hangi ürün",
-        "hangi kargo", "hangi şehir", "kaç müşteri", "kaç ürün",
-    )
-    if any(k in q_lower for k in sql_kaliplari):
-        return "SQL_VERITABANI"
-
-    # 6. Belirsiz sorularda LLM Yönlendirici (Sadece 16 token üretim sınırıyla hızlı fallback)
+    # 4. Belirsiz sorularda LLM Yönlendirici (Sadece 16 token üretim sınırıyla hızlı fallback)
     history_text = format_chat_history(chat_history, max_turns=2)
     prompt = f"""Sen TrentSepet yapay zeka sisteminin Yönlendirici Ajanısın (Router Agent).
 Görevin, kullanıcının sorusunu inceleyip aşağıdaki 4 araçtan (kategoriden) SADECE BİRİNİN adını döndürmektir:

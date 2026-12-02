@@ -514,3 +514,80 @@ def retrieve_few_shot_examples(query: str, top_k: int = 2) -> list[dict]:
         ]
     except Exception:
         return _keyword_retrieve_few_shot(query, top_k=top_k)
+
+
+# 🧭 SEMANTİK ROUTER (VEKTÖR TABANLI YÖNLENDİRİCİ) ÖRNEK CÜMLELERİ
+ROUTE_UTTERANCES: dict[str, list[str]] = {
+    "HIBRIT_SQL_RAG": [
+        "Yıldız Satıcı rozetini hak eden mağazalar hangileri ve hangi komisyon avantajını alacaklar?",
+        "Satıcı puanı şirket barajının altında kalan mağazalar hangileri ve bunlara hangi yaptırımlar uygulanmalı?",
+        "Kargo firmalarının geciken sipariş sayılarını bul ve şirket SLA kurallarına göre hangi cezalara tabi olduklarını açıkla",
+        "Kurallara göre kalite uyarısı veya kısıtlama alması gereken satıcı mağazalar kimler?",
+        "Hasarlı kargo nedeniyle tazminat kesilecek kargo firmaları ve toplam iade tutarları nelerdir?",
+    ],
+    "SQL_VERITABANI": [
+        "En çok ciro yapan ilk 5 satıcı mağaza hangileri?",
+        "Kategorilere göre toplam satılan ürün adedi ve toplam ciro nedir?",
+        "Kargo firmalarına göre toplam gecikme gün sayısı nedir?",
+        "İade nedenlerine göre iade sayısı ve toplam iade tutarı nedir?",
+        "Toplam sipariş sayısı ve net ciro kaç TL'dir?",
+        "Peki sadece İstanbul'daki satıcılar için aynı listeyi getir",
+        "Şehirlere göre müşteri sayısı ve toplam harcama dağılımı nasıldır?",
+    ],
+    "BILGI_BANKASI_RAG": [
+        "İade süresi kaç gündür ve hangi ürünlerde iade kabul edilmez?",
+        "Müşteri parfümün ambalajını açıp beğenmedi, parasını geri alabilir mi?",
+        "Kargo firmalarına uygulanan gecikme cezası SLA kuralları nedir?",
+        "Satıcı puanı 8.0 veya 7.0 altına düşerse ne olur? Yıldız satıcı şartı nedir?",
+        "Satıcı hak ediş ödemeleri ne zaman yapılır ve kategori komisyon oranları nedir?",
+        "Kupon maliyeti nasıl paylaşılır ve net ciro formülü nasıl hesaplanır?",
+    ],
+    "GENEL_SOHBET": [
+        "Merhaba, nasılsın?",
+        "Selam, bugün keyifler nasıl?",
+        "Çok teşekkür ederim, eline sağlık.",
+        "Sen kimsin ve bana nasıl yardımcı olabilirsin?",
+        "Günaydın, kolay gelsin.",
+    ],
+}
+
+
+def semantic_route_intent(
+    query: str,
+    min_confidence: float = 0.42,
+) -> tuple[str | None, float]:
+    """
+    🧭 SEMANTİK ROUTER (EMBEDDING TABANLI NİYET SINIFLANDIRICI):
+    Kullanıcının sorusunun vektörünü 4 rotanın örnek cümle vektörleriyle Kosinüs Benzerliği
+    üzerinden karşılaştırır. En yüksek ortalama benzerliği veren rotayı ve güven skorunu döndürür.
+    Eğer en iyi skor `min_confidence` altındaysa (None, skor) döner ve LLM yedek yönlendirici devreye girer.
+    """
+    try:
+        items = []
+        for route_name, utterances in ROUTE_UTTERANCES.items():
+            for idx, utt in enumerate(utterances):
+                items.append((f"route:{route_name}:{idx}", utt))
+
+        vectors = ensure_cached_embeddings(items)
+        query_vec = get_embedding(query)
+
+        route_scores: list[tuple[float, str]] = []
+        for route_name, utterances in ROUTE_UTTERANCES.items():
+            sims = [
+                cosine_similarity(query_vec, vectors[f"route:{route_name}:{idx}"])
+                for idx in range(len(utterances))
+            ]
+            sims.sort(reverse=True)
+            # En yakın 2 örnek cümlenin ağırlıklı ortalaması (en yakın %70, 2. yakın %30)
+            top1 = sims[0]
+            top2 = sims[1] if len(sims) > 1 else top1
+            score = (0.70 * top1) + (0.30 * top2)
+            route_scores.append((score, route_name))
+
+        route_scores.sort(key=lambda x: x[0], reverse=True)
+        best_score, best_route = route_scores[0]
+        if best_score >= min_confidence:
+            return best_route, round(best_score, 3)
+        return None, round(best_score, 3)
+    except Exception:
+        return None, 0.0
