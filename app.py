@@ -16,7 +16,7 @@ importlib.reload(main)
 importlib.reload(evaluator)
 
 from database import DB_PATH, get_db_schema, init_db, reset_db_with_mode
-from evaluator import BENCHMARK_TESTS, evaluate_single_test
+from evaluator import BENCHMARK_TESTS, evaluate_single_test, run_system_health_tests
 from knowledge_base import (
     KNOWLEDGE_BASE_CHUNKS,
     SQL_FEW_SHOT_EXAMPLES,
@@ -294,7 +294,36 @@ with tab_data:
 
 # ---------- Model testi sekmesi ----------
 with tab_eval:
-    st.subheader("Model testi")
+    st.subheader("Sistem sağlık testi (hızlı)")
+    st.caption(
+        "Semantik Router (4 rota), Hibrit RAG (3 doküman), SQL Güvenlik Kalkanı (3 saldırı) "
+        "ve Türkçe LOWER() uyumunu toplam 11 kontrolde ~2 saniyede test eder."
+    )
+    if st.button("Sistem sağlık testini başlat", use_container_width=False):
+        with st.spinner("11 sistem kontrolü çalıştırılıyor..."):
+            st.session_state.last_health_check = run_system_health_tests()
+
+    if "last_health_check" in st.session_state:
+        hc_list = st.session_state.last_health_check
+        hc_pass = sum(1 for r in hc_list if r["is_pass"])
+        hc_total = len(hc_list)
+        hc_rate = (hc_pass / hc_total) * 100 if hc_total else 0
+        h1, h2 = st.columns(2)
+        h1.metric("Sistem başarı oranı", f"%{hc_rate:.0f} ({hc_pass}/{hc_total})")
+        h2.metric("Toplam süre", f"{sum(r['Süre (sn)'] for r in hc_list):.2f} sn")
+        st.dataframe(
+            pd.DataFrame(
+                [
+                    {k: v for k, v in r.items() if k != "is_pass"}
+                    for r in hc_list
+                ]
+            ),
+            use_container_width=True,
+            hide_index=True,
+        )
+
+    st.divider()
+    st.subheader("SQL model testi (Benchmark)")
     st.caption(
         "Beş standart soruyu seçilen modelle çözdürür; sonuç doğruluğunu (Execution Accuracy) "
         "ve yanıt süresini ölçer."

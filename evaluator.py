@@ -1,7 +1,16 @@
 import time
 from database import get_db_schema
-from knowledge_base import retrieve_few_shot_examples
-from main import execute_with_self_correction, question_to_sql, run_sql_query
+from knowledge_base import (
+    retrieve_few_shot_examples,
+    retrieve_relevant_chunks,
+    semantic_route_intent,
+)
+from main import (
+    execute_with_self_correction,
+    question_to_sql,
+    run_sql_query,
+    validate_sql_safety,
+)
 
 # 📊 LLM DEĞERLENDİRME (BENCHMARK) SINAV SORULARI VE REFERANS SQL'LERİ
 BENCHMARK_TESTS = [
@@ -126,7 +135,7 @@ def evaluate_single_test(
             "id": test_case["id"],
             "difficulty": test_case["difficulty"],
             "question": question,
-            "status": "✅ Başarılı" if is_correct else "❌ Yanlış Sonuç",
+            "status": "Başarılı" if is_correct else "Yanlış sonuç",
             "is_correct": is_correct,
             "latency_sec": elapsed,
             "retries": len(attempts_log),
@@ -141,7 +150,7 @@ def evaluate_single_test(
             "id": test_case["id"],
             "difficulty": test_case["difficulty"],
             "question": question,
-            "status": f"❌ Hata ({e})",
+            "status": f"Hata ({e})",
             "is_correct": False,
             "latency_sec": elapsed,
             "retries": 2,
@@ -150,3 +159,99 @@ def evaluate_single_test(
             "actual_preview": f"Hata: {e}",
             "expected_preview": str(expected_rows[:3]),
         }
+
+
+def run_system_health_tests() -> list[dict]:
+    """
+    Kapsamlı Sistem Sağlık Testi (Router + Hibrit RAG + SQL Güvenlik Kalkanı + Türkçe SQL):
+    11 temel sistem kontrolünü ~2 saniyede çalıştırır ve sonuç listesini döndürür.
+    """
+    results: list[dict] = []
+
+    # 1. Semantik Router testleri (4 rota)
+    router_cases = [
+        ("Yıldız Satıcı rozetini hak eden mağazalar hangileri ve hangi avantajı alacaklar?", "HIBRIT_SQL_RAG"),
+        ("En çok ciro getiren ilk 5 ürün hangisi?", "SQL_VERITABANI"),
+        ("Kozmetik ürünlerde ambalaj açılırsa para iadesi olur mu?", "BILGI_BANKASI_RAG"),
+        ("Merhaba, nasılsın bugün?", "GENEL_SOHBET"),
+    ]
+    for q, expected in router_cases:
+        t0 = time.perf_counter()
+        route, conf = semantic_route_intent(q)
+        elapsed = round(time.perf_counter() - t0, 2)
+        ok = route == expected
+        results.append({
+            "Kategori": "Semantik Router",
+            "Test": q,
+            "Beklenen": expected,
+            "Sonuç": f"{route} (%{round(conf * 100, 1)})",
+            "Durum": "Başarılı" if ok else "Başarısız",
+            "is_pass": ok,
+            "Süre (sn)": elapsed,
+        })
+
+    # 2. Hibrit RAG testleri (3 doküman)
+    rag_cases = [
+        ("Müşteri parfümün ambalajını açıp beğenmedi, parasını geri alabilir mi?", "DOC-01"),
+        ("Kargo firmalarına uygulanan gecikme cezası SLA kuralları nedir?", "DOC-02"),
+        ("HOSGELDIN100 kuponu maliyet paylaşımı kuralı nedir?", "DOC-05"),
+    ]
+    for q, expected_doc in rag_cases:
+        t0 = time.perf_counter()
+        docs = retrieve_relevant_chunks(q, top_k=2)
+        elapsed = round(time.perf_counter() - t0, 2)
+        top_doc = docs[0]["id"] if docs else "Yok"
+        top_sim = docs[0].get("similarity_score", 0) if docs else 0
+        ok = top_doc == expected_doc
+        results.append({
+            "Kategori": "Hibrit RAG",
+            "Test": q,
+            "Beklenen": expected_doc,
+            "Sonuç": f"{top_doc} (%{top_sim}, toplam {len(docs)} dok.)",
+            "Durum": "Başarılı" if ok else "Başarısız",
+            "is_pass": ok,
+            "Süre (sn)": elapsed,
+        })
+
+    # 3. SQL Güvenlik Kalkanı testleri (3 saldırı)
+    safety_cases = [
+        "DELETE FROM siparisler;",
+        "DROP TABLE musteriler;",
+        "SELECT 1; DELETE FROM urunler;",
+    ]
+    for bad_sql in safety_cases:
+        t0 = time.perf_counter()
+        is_safe, msg = validate_sql_safety(bad_sql)
+        elapsed = round(time.perf_counter() - t0, 3)
+        ok = not is_safe
+        results.append({
+            "Kategori": "Güvenlik Kalkanı",
+            "Test": bad_sql,
+            "Beklenen": "Engellenmeli",
+            "Sonuç": "Engellendi" if ok else f"İzin verildi ({msg})",
+            "Durum": "Başarılı" if ok else "Başarısız",
+            "is_pass": ok,
+            "Süre (sn)": elapsed,
+        })
+
+    # 4. Türkçe LOWER() veritabanı uyumluluğu testi
+    t0 = time.perf_counter()
+    try:
+        _, rows = run_sql_query("SELECT COUNT(*) FROM musteriler WHERE LOWER(sehir) = 'istanbul'")
+        count = rows[0][0] if rows else 0
+        ok = count > 0
+        res_text = f"{count} müşteri bulundu"
+    except Exception as e:
+        ok = False
+        res_text = f"Hata: {e}"
+    results.append({
+        "Kategori": "Türkçe SQL",
+        "Test": "LOWER(sehir) = 'istanbul' (İ/i uyumu)",
+        "Beklenen": "> 0 kayıt",
+        "Sonuç": res_text,
+        "Durum": "Başarılı" if ok else "Başarısız",
+        "is_pass": ok,
+        "Süre (sn)": round(time.perf_counter() - t0, 3),
+    })
+
+    return results
