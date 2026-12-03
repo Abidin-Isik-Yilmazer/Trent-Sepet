@@ -25,6 +25,7 @@ from knowledge_base import (
 )
 from main import (
     AVAILABLE_MODELS,
+    analyze_reviews_json,
     answer_general_chat_stream,
     answer_with_rag_stream,
     classify_intent,
@@ -164,6 +165,64 @@ def get_table_preview(table_name: str, limit: int = 100) -> tuple[pd.DataFrame, 
         return df, total_rows
 
 
+def get_review_entities(entity_type: str) -> list[str]:
+    """Yorum analizi için veritabanındaki ürün veya satıcı mağaza isimlerini döndürür."""
+    with sqlite3.connect(DB_PATH) as conn:
+        cursor = conn.cursor()
+        if entity_type == "Satıcı mağaza":
+            cursor.execute(
+                """
+                SELECT s.satici_adi
+                FROM saticilar s
+                JOIN urunler u ON u.satici_id = s.id
+                JOIN musteri_yorumlari my ON my.urun_id = u.id
+                GROUP BY s.id, s.satici_adi
+                ORDER BY COUNT(my.id) DESC;
+                """
+            )
+        else:
+            cursor.execute(
+                """
+                SELECT u.urun_adi
+                FROM urunler u
+                JOIN musteri_yorumlari my ON my.urun_id = u.id
+                GROUP BY u.id, u.urun_adi
+                ORDER BY COUNT(my.id) DESC;
+                """
+            )
+        return [row[0] for row in cursor.fetchall()]
+
+
+def get_reviews_for_entity(entity_type: str, entity_name: str) -> list[tuple]:
+    """Seçilen ürün veya satıcının (puan, yorum_metni, yorum_tarihi) kayıtlarını döndürür."""
+    with sqlite3.connect(DB_PATH) as conn:
+        cursor = conn.cursor()
+        if entity_type == "Satıcı mağaza":
+            cursor.execute(
+                """
+                SELECT my.puan, my.yorum_metni, my.yorum_tarihi
+                FROM musteri_yorumlari my
+                JOIN urunler u ON my.urun_id = u.id
+                JOIN saticilar s ON u.satici_id = s.id
+                WHERE s.satici_adi = ?
+                ORDER BY my.yorum_tarihi DESC;
+                """,
+                (entity_name,),
+            )
+        else:
+            cursor.execute(
+                """
+                SELECT my.puan, my.yorum_metni, my.yorum_tarihi
+                FROM musteri_yorumlari my
+                JOIN urunler u ON my.urun_id = u.id
+                WHERE u.urun_adi = ?
+                ORDER BY my.yorum_tarihi DESC;
+                """,
+                (entity_name,),
+            )
+        return cursor.fetchall()
+
+
 # ---------- Küçük görüntüleme yardımcıları ----------
 def similarity_label(item: dict) -> str:
     score = item.get("similarity_score")
@@ -236,9 +295,106 @@ c6.metric("Müşteri memnuniyeti", f"{kpi['ort_yorum']:.2f} / 5")
 
 st.write("")
 
-tab_chat, tab_data, tab_eval, tab_settings = st.tabs(
-    ["Asistan", "Veri ve kaynaklar", "Model testi", "Ayarlar"]
+tab_chat, tab_reviews, tab_data, tab_eval, tab_settings = st.tabs(
+    ["Asistan", "Yorum analizi", "Veri ve kaynaklar", "Model testi", "Ayarlar"]
 )
+
+# ---------- Yorum analizi (Structured Output / JSON Schema) sekmesi ----------
+with tab_reviews:
+    st.subheader("Müşteri yorumları analizi (Structured JSON)")
+    st.caption(
+        "Seçilen ürün veya satıcının müşteri yorumlarını Ollama JSON Schema kısıtlamasıyla analiz eder; "
+        "garantili yapısal JSON formatında duygu, şikayet konuları ve öncelikli aksiyon üretir."
+    )
+
+    r1, r2, r3 = st.columns([2, 3, 2])
+    with r1:
+        analiz_tipi = st.radio(
+            "Analiz kapsamı",
+            ["Satıcı mağaza", "Ürün"],
+            horizontal=True,
+        )
+    secenekler = get_review_entities(analiz_tipi)
+    with r2:
+        secilen_varlik = st.selectbox(analiz_tipi, secenekler) if secenekler else None
+    with r3:
+        st.write("")
+        analiz_btn = st.button(
+            "Yorumları analiz et",
+            type="primary",
+            use_container_width=True,
+            disabled=not secilen_varlik,
+        )
+
+    if secilen_varlik:
+        yorum_kayitlari = get_reviews_for_entity(analiz_tipi, secilen_varlik)
+        toplam_yorum = len(yorum_kayitlari)
+        ort_yildiz = sum(r[0] for r in yorum_kayitlari) / toplam_yorum if toplam_yorum else 0.0
+        dusuk_puan = sum(1 for r in yorum_kayitlari if r[0] <= 2)
+
+        y1, y2, y3 = st.columns(3)
+        y1.metric("Toplam yorum", f"{toplam_yorum:,}")
+        y2.metric("Ortalama yıldız", f"{ort_yildiz:.2f} / 5")
+        y3.metric("Düşük puan (1-2 yıldız)", f"{dusuk_puan:,}")
+
+        # 1-5 yıldız dağılım grafiği
+        puan_dagilimi = pd.DataFrame(
+            {
+                "Yıldız": [f"{p} yıldız" for p in range(1, 6)],
+                "Yorum sayısı": [sum(1 for r in yorum_kayitlari if r[0] == p) for p in range(1, 6)],
+            }
+        ).set_index("Yıldız")
+        st.bar_chart(puan_dagilimi)
+
+        if analiz_btn:
+            t0 = time.perf_counter()
+            try:
+                with st.spinner(f"Structured JSON analizi yapılıyor ({aktif_model})..."):
+                    analiz_sonucu = analyze_reviews_json(
+                        secilen_varlik, yorum_kayitlari, model_name=aktif_model
+                    )
+                gecen = round(time.perf_counter() - t0, 2)
+                st.session_state.last_review_analysis = {
+                    "entity": secilen_varlik,
+                    "model": aktif_model,
+                    "elapsed": gecen,
+                    "data": analiz_sonucu,
+                }
+            except Exception as e:
+                st.error(f"Yorum analizi çalıştırılamadı: `{e}`")
+
+        last_ra = st.session_state.get("last_review_analysis")
+        if last_ra and last_ra["entity"] == secilen_varlik:
+            d = last_ra["data"]
+            st.caption(f"Model: {last_ra['model']}  ·  Süre: {last_ra['elapsed']} sn  ·  Format: JSON Schema")
+
+            k1, k2 = st.columns(2)
+            k1.metric("Genel duygu", d.get("genel_duygu", "-"))
+            k2.metric("Memnuniyet skoru", f"{d.get('memnuniyet_skoru', 0)} / 100")
+
+            st.markdown(f"**Özet:** {d.get('ozet', '')}")
+
+            c_pos, c_neg = st.columns(2)
+            with c_pos:
+                st.markdown("**Olumlu yönler**")
+                for item in d.get("olumlu_yonler", []):
+                    st.markdown(f"- {item}")
+            with c_neg:
+                st.markdown("**Şikayet konuları**")
+                for item in d.get("sikayet_konulari", []):
+                    st.markdown(f"- {item}")
+
+            st.info(f"**Öncelikli aksiyon:** {d.get('oncelikli_aksiyon', '')}")
+
+            with st.expander("Ham JSON çıktısı (Structured Output)"):
+                st.json(d)
+
+        with st.expander(f"Örnek müşteri yorumları ({min(20, toplam_yorum)} / {toplam_yorum})"):
+            st.dataframe(
+                pd.DataFrame(yorum_kayitlari[:20], columns=["Puan", "Yorum", "Tarih"]),
+                use_container_width=True,
+                hide_index=True,
+            )
 
 # ---------- Ayarlar sekmesi ----------
 with tab_settings:

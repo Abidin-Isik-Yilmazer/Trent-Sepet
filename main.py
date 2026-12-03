@@ -688,6 +688,129 @@ Yönetici Aksiyon Raporu:"""
     return ask_ollama_stream(prompt, model_name=model_name, num_predict=450)
 
 
+# Yapısal Çıktı (Structured Output) için JSON Schema tanımı
+REVIEW_ANALYSIS_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "genel_duygu": {
+            "type": "string",
+            "enum": ["Olumlu", "Karışık", "Olumsuz"],
+        },
+        "memnuniyet_skoru": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 100,
+        },
+        "ozet": {"type": "string"},
+        "olumlu_yonler": {
+            "type": "array",
+            "items": {"type": "string"},
+        },
+        "sikayet_konulari": {
+            "type": "array",
+            "items": {"type": "string"},
+        },
+        "oncelikli_aksiyon": {"type": "string"},
+    },
+    "required": [
+        "genel_duygu",
+        "memnuniyet_skoru",
+        "ozet",
+        "olumlu_yonler",
+        "sikayet_konulari",
+        "oncelikli_aksiyon",
+    ],
+}
+
+
+def ask_ollama_json(
+    prompt: str,
+    json_schema: dict,
+    model_name: str | None = None,
+    num_predict: int = 420,
+) -> dict:
+    """
+    YAPISAL ÇIKTI (STRUCTURED OUTPUT / JSON SCHEMA):
+    Ollama'nın `format` parametresine doğrudan JSON Schema vererek modelin yalnızca
+    bu şemaya %100 uyan geçerli bir JSON nesnesi üretmesini garanti altına alır.
+    """
+    payload = {
+        "model": model_name or MODEL_NAME,
+        "system": TURKISH_SYSTEM_PROMPT,
+        "prompt": prompt,
+        "format": json_schema,
+        "stream": False,
+        "keep_alive": OLLAMA_KEEP_ALIVE,
+        "options": {
+            "temperature": 0.1,
+            "repeat_penalty": 1.08,
+            "num_ctx": OLLAMA_NUM_CTX,
+            "num_predict": num_predict,
+        },
+    }
+    data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        OLLAMA_URL,
+        data=data,
+        headers={"Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(req) as response:
+        result = json.loads(response.read().decode("utf-8"))
+        raw_text = result.get("response", "").strip()
+        return json.loads(raw_text)
+
+
+def analyze_reviews_json(
+    entity_name: str,
+    reviews: list[tuple],
+    model_name: str | None = None,
+) -> dict:
+    """
+    Seçilen ürün veya satıcının müşteri yorumlarını Structured Output (JSON Schema)
+    kullanarak duygu, memnuniyet skoru, olumlu yönler, şikayet konuları ve acil aksiyona ayırır.
+    """
+    if not reviews:
+        return {
+            "genel_duygu": "Karışık",
+            "memnuniyet_skoru": 0,
+            "ozet": "Bu seçim için henüz müşteri yorumu bulunmuyor.",
+            "olumlu_yonler": [],
+            "sikayet_konulari": [],
+            "oncelikli_aksiyon": "Müşteri yorumu toplamak için teslimat sonrası değerlendirme hatırlatması gönderin.",
+        }
+
+    # Düşük ve yüksek puanlı yorumları dengeli örnekleyerek (en fazla 25 yorum) LLM'e ver
+    low_reviews = [r for r in reviews if r[0] <= 3][:12]
+    high_reviews = [r for r in reviews if r[0] >= 4][:13]
+    sampled = low_reviews + high_reviews
+    if not sampled:
+        sampled = reviews[:25]
+
+    ort_puan = sum(r[0] for r in reviews) / len(reviews)
+    yorum_satirlari = [f"- ({puan}/5 yıldız, {tarih}): {metin}" for puan, metin, tarih in sampled]
+    yorum_metni = "\n".join(yorum_satirlari)
+
+    prompt = f"""Aşağıda TrentSepet pazaryerindeki '{entity_name}' için gerçek müşteri yorumları verilmiştir.
+Toplam yorum sayısı: {len(reviews)} | Ortalama yıldız puanı: {ort_puan:.2f} / 5
+
+Müşteri Yorumları (Örneklem):
+{yorum_metni}
+
+Görevin:
+Yukarıdaki yorumları analiz edip istenen JSON şemasını eksiksiz ve sade Türkçe ile doldur:
+- genel_duygu: 'Olumlu', 'Karışık' veya 'Olumsuz'
+- memnuniyet_skoru: 0 ile 100 arasında tam sayı
+- ozet: Yönetici için 1-2 cümlelik net Türkçe özet
+- olumlu_yonler: En fazla 3 kısa madde (yorumlarda övülen yönler)
+- sikayet_konulari: En fazla 3 kısa madde (yorumlarda şikayet edilen kök nedenler)
+- oncelikli_aksiyon: Yöneticinin hemen atması gereken en önemli 1 somut aksiyon"""
+
+    parsed = ask_ollama_json(prompt, REVIEW_ANALYSIS_SCHEMA, model_name=model_name)
+    # Savunmacı doğrulama
+    parsed["memnuniyet_skoru"] = max(0, min(100, int(parsed.get("memnuniyet_skoru", round(ort_puan * 20)))))
+    return parsed
+
+
 def ask_assistant(question: str, chat_history: list[dict] | None = None) -> dict | None:
     """Tek bir soruyu uçtan uca (Router Ajan -> SQL veya RAG veya Sohbet -> Canlı Cevap) işler."""
     print(f"\n❓ SORU: {question}")
